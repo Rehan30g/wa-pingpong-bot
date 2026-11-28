@@ -856,11 +856,9 @@ test("evaluasi antrean yang basi (ada pesan lebih baru) dilewati", async () => {
     assert.equal(r2.action, "superseded", "evaluasi basi dilewati, pesan terbaru mewakili");
     assert.equal(r3.action, "reply");
     assert.equal(sock.sent.length, 2);
-    assert.deepEqual(
-      [...sock.reads].sort(),
-      ["m1", "m3"],
-      "pesan basi tidak ditandai terbaca karena Jev tidak meresponsnya",
-    );
+    // 28 Nov (owner: "keterima → kebaca lama"): centang biru dikirim begitu jeda tunggu
+    // pesan itu habis, jadi m2 terbaca walau evaluasinya kemudian dilewati karena basi.
+    assert.deepEqual([...sock.reads].sort(), ["m1", "m2", "m3"]);
     assert.equal(mock.state.decisions.length, 2);
   });
 });
@@ -882,6 +880,29 @@ test("[[lanjut]] memecah obrolan jadi beberapa bubble; jawaban berdaftar tetap s
   });
 });
 
+test("chatBubbles: balasan satu paragraf dipecah seperti orang ngetik beruntun", () => {
+  const { chatBubbles } = require("../ai/humanize");
+  const previous = process.env.AI_AUTO_BUBBLES;
+  delete process.env.AI_AUTO_BUBBLES;
+  try {
+    assert.deepEqual(chatBubbles("belum, kenapa emang?"), ["belum", "kenapa emang?"]);
+    assert.deepEqual(chatBubbles("Maya bener. Sydney cuma kota terbesarnya."), ["Maya bener.", "Sydney cuma kota terbesarnya."]);
+    assert.deepEqual(chatBubbles("satu. dua dua. tiga tiga. empat empat."), ["satu. dua dua.", "tiga tiga.", "empat empat."], "pecahan 1 kata digabung");
+    assert.deepEqual(chatBubbles("a a. b b. c c. d d."), ["a a.", "b b.", "c c. d d."], "maks 3 bubble");
+    // Yang tidak dipecah: jawaban satu kata, koma tanpa isi di kanan, angka bertitik, link, daftar.
+    assert.deepEqual(chatBubbles("iya"), ["iya"]);
+    assert.deepEqual(chatBubbles("lagi rebahan sih, kenapa"), ["lagi rebahan sih, kenapa"]);
+    assert.deepEqual(chatBubbles("Harga emas Rp2.501.000 per gram."), ["Harga emas Rp2.501.000 per gram."]);
+    assert.deepEqual(chatBubbles("cek di https://a.com. udah"), ["cek di https://a.com. udah"]);
+    assert.deepEqual(chatBubbles("pilihan:\n• A\n• B"), ["pilihan:\n• A\n• B"]);
+    process.env.AI_AUTO_BUBBLES = "false";
+    assert.deepEqual(chatBubbles("belum, kenapa emang?"), ["belum, kenapa emang?"]);
+  } finally {
+    if (previous === undefined) delete process.env.AI_AUTO_BUBBLES;
+    else process.env.AI_AUTO_BUBBLES = previous;
+  }
+});
+
 test("rem humor: setelah beberapa balasan bercanda, prompt meminta jawaban lurus", async () => {
   const { humorBrake, recentJokeCount } = require("../ai/agent/persona");
   const bot = (text) => ({ is_bot: true, text });
@@ -889,7 +910,7 @@ test("rem humor: setelah beberapa balasan bercanda, prompt meminta jawaban lurus
   assert.equal(humorBrake(calm), "");
   const jokey = [bot("kok dramatis wkwk"), bot("kayak drama korea haha"), bot("siap 😂")];
   assert.deepEqual(recentJokeCount(jokey), { jokes: 3, total: 3 });
-  assert.match(humorBrake(jokey), /3 dari 3 balasan terakhirmu sudah bercanda; kali ini kurangi 'wkwk', emoji tawa, dan roasting, tapi tetap hangat dan playful/);
+  assert.match(humorBrake(jokey), /3 dari 3 balasan terakhirmu sudah bercanda; kali ini jawab datar dan biasa aja/);
   assert.equal(humorBrake([bot("wkwk iya"), bot("siap")]), "", "sesekali bercanda itu wajar");
   // Ekspresi yang sama berulang (mis. 😑 dari riwayat sendiri) dilarang dulu.
   assert.match(humorBrake([bot("jir 😑 yaudah"), bot("oke"), bot("serius? 😑")]), /berulang kali memakai 😑; JANGAN pakai itu/);
@@ -898,8 +919,8 @@ test("rem humor: setelah beberapa balasan bercanda, prompt meminta jawaban lurus
     const sock = makeAiSock();
     for (const text of ["kenapa emangnya, kok dramatis wkwk", "bantuan macem apa nih, kayak drama korea wkwk", "hah? wkwk"]) agent.remember("brake@g.us", { sender: "Grad", senderId: "BOT", text, isBot: true });
     await agent.processGroupMessage({ ...dialogueArgs(sock, "brake@g.us", "B-bantu AKU", "k1"), explicitMention: true });
-    assert.match(JSON.stringify(mock.state.chat[0].messages), /tetap hangat dan playful/);
-    assert.match(JSON.stringify(mock.state.chat[0].messages[0]), /HARGA DIRI/);
+    assert.match(JSON.stringify(mock.state.chat[0].messages), /jawab datar dan biasa aja/);
+    assert.match(JSON.stringify(mock.state.chat[0].messages[0]), /ENERGI IKUT LAWAN BICARA/);
   });
 });
 

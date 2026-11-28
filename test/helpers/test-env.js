@@ -19,9 +19,20 @@ function setupIsolatedTestEnv(prefix = "wa-test-") {
   process.env.DASHBOARD_TOKEN_FILE = path.join(testDir, "dashboard-token");
   process.env.NOTEBOOK_FILE = path.join(testDir, "notebook.json");
   process.env.WORKSPACE_DIR = path.join(testDir, "workspace");
+  // Catatan pesan menggantung (ai/agent/dangling.js) tidak boleh menulis ke data/ asli.
+  process.env.DANGLING_LOG_FILE = path.join(testDir, "dangling-log.jsonl");
+  // Riwayat obrolan yang ditulis ke disk (ai/memory/history-store.js) juga terisolasi.
+  process.env.HISTORY_FILE = path.join(testDir, "chat-history.json");
+  process.env.POLLS_FILE = path.join(testDir, "polls.json");
   // Tes tidak boleh memakai key asli dari .env (dotenv tidak menimpa env yang
   // sudah ada). Tes AI memasang key palsu + mock server sendiri.
   process.env.OPENROUTER_API_KEY = "";
+  // Key NanoGPT asli juga dikosongkan supaya model obrolan tetap ke mock OpenRouter.
+  process.env.NANOGPT_API_KEY = "";
+  // Tes alur menghitung pesan terkirim; pemecah otomatis diuji terpisah (chatBubbles).
+  process.env.AI_AUTO_BUBBLES = "false";
+  // Model keputusan di tes selalu tunggal kecuali tes cadangan menyetelnya sendiri.
+  process.env.JEV_FALLBACK_MODEL = "";
 
   function cleanup() {
     try {

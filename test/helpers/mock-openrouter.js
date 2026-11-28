@@ -4,8 +4,9 @@ const http = require("node:http");
 // /chat/completions; tiap item: string (content), atau { content, tool_calls,
 // annotations, cost, delayMs } atau { status, error } untuk respons error. Item terakhir dipakai ulang bila antrean habis.
 function createMockOpenRouter({ decision = { choice: "reply", confidence: 0.95 }, opportunity = { choice: "none", confidence: 0.9 }, chat = ["Oke."] } = {}) {
-  const state = { decisions: [], chat: [], audio: [] };
-  const script = { decision, opportunity, effort: null, chat: [...chat], audio: null };
+  const state = { decisions: [], chat: [], audio: [], planner: [] };
+  // planner: antrean jawaban JSON perencana jadwal (ai/agent/planner.js). Default = lanjut seperti biasa.
+  const script = { decision, opportunity, effort: null, chat: [...chat], audio: null, planner: ['{"aksi":"jadwalkan","keputusan":"kirim","alasan":"mock"}'] };
   const server = http.createServer((req, res) => {
     let body = "";
     req.on("data", (chunk) => { body += chunk; });
@@ -22,6 +23,12 @@ function createMockOpenRouter({ decision = { choice: "reply", confidence: 0.95 }
         if (isAudio) {
           state.audio.push(payload);
           res.end(JSON.stringify({ choices: [{ message: { content: script.audio || "{}" } }], usage: { cost: 0.0005 } }));
+          return;
+        }
+        if (String(payload.messages?.[0]?.content || "").startsWith("Kamu modul perencana")) {
+          state.planner.push(payload);
+          const answer = script.planner.length > 1 ? script.planner.shift() : script.planner[0];
+          res.end(JSON.stringify({ choices: [{ message: { content: answer } }], usage: { cost: 0.0001 } }));
           return;
         }
         state.chat.push(payload);

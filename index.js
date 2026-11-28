@@ -11,6 +11,9 @@ const {
 const { Boom } = require("@hapi/boom");
 const qrcode = require("qrcode-terminal");
 const { downloadContentFromMessage, getContentType } = require("@whiskeysockets/baileys");
+const polls = require("./ai/polls");
+const typing = require("./ai/typing");
+const buttons = require("./ai/buttons");
 const commands = require("fs")
   .readdirSync("./commands")
   .filter((f) => f.endsWith(".js"))
@@ -231,6 +234,9 @@ async function startBot() {
     for (const update of updates || []) groupMetadataCache.delete(update.id);
   });
   sock.ev.on("group-participants.update", ({ id }) => groupMetadataCache.delete(id));
+  // Status mengetik orang lain: Grad menunggu pengirim yang pesannya sedang ditampung (ai/typing.js).
+  sock.ev.on("presence.update", (update) => typing.notePresence(update));
+  typing.setSubscriber((chatJid) => sock?.presenceSubscribe?.(chatJid));
 
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
@@ -306,6 +312,9 @@ function getText(m) {
     content.imageMessage?.caption ||
     content.videoMessage?.caption ||
     content.documentMessage?.caption ||
+    polls.pollText(polls.pollFromMessage(m.message)) ||
+    buttons.responseText(m.message) ||
+    buttons.interactiveText(m.message) ||
     ""
   ).trim();
 }
@@ -374,6 +383,7 @@ function getContextInfo(m) {
     m.message?.documentMessage?.contextInfo ||
     m.message?.documentWithCaptionMessage?.message?.documentMessage?.contextInfo ||
     m.message?.stickerMessage?.contextInfo ||
+    buttons.responseContext(m.message) ||
     {}
   );
 }
@@ -388,6 +398,8 @@ function getQuotedText(m) {
     quoted.videoMessage?.caption ||
     quoted.documentMessage?.caption ||
     (quoted.documentMessage ? documentLabel(documentMeta(quoted.documentMessage)) : "") ||
+    polls.pollText(polls.pollFromMessage(quoted)) ||
+    buttons.interactiveText(quoted) ||
     ""
   ).trim();
 }
@@ -715,6 +727,20 @@ require("./ai/agent/mentions").setMentionJidResolver(async (groupId, phone) => {
   return participant?.id || `${phone}@s.whatsapp.net`;
 });
 groupAgent.setStickerDownloader((stickerMessage) => downloadMedia({ message: { stickerMessage } }, { maxBytes: 2 * 1_048_576 }));
+polls.setSocket(() => sock);
+// Pesan bertombol (fitur eksperimental `tombol`): relay langsung dengan node <biz>,
+// lewat rute DM yang sama dengan sendMessage dan disimpan untuk permintaan kirim ulang.
+buttons.setSocket(() => sock);
+buttons.setSender(async (jid, message) => {
+  const sent = await buttons.relayDirect(sock, routeDmJid(jid), message);
+  rememberSentMessage(sent);
+  return sent;
+});
+// Sesi klik polling yang sudah tenang → satu baris riwayat atas nama pemilih (tanpa model).
+polls.setSettleHandler(({ voterId, text, context }) => {
+  if (!context?.historyKey) return;
+  groupAgent.remember(context.historyKey, { sender: context.sender, senderId: voterId, text, isBot: false });
+});
 
 // Voice note langsung dan yang di-reply → teks transkrip + mp3 untuk listen_audio.
 async function readVoiceNotes(m, { jid, isGroup, senderJid }) {
@@ -840,6 +866,29 @@ async function runLegacyMessageFlow({
 
   observeStickerTraffic({ m, jid, isGroup, isAllowedGroup, text, senderJid, senderTag, senderPhoneVerified });
 
+  // Ketukan pada pertanyaan sekali-jawab (/debug userask): jawaban pertama menang,
+  // pesan TOMBOL-nya dihapus untuk semua (pertanyaan tetap ada) supaya tidak ada yang memilih dobel.
+  const askHit = buttons.askTap(m.message);
+  if (askHit) {
+    const who = m.pushName || senderTag;
+    const claim = buttons.claimAsk(askHit.token, askHit.index, who);
+    if (claim.first) {
+      console.log(`[TOMBOL] userask dijawab token=${askHit.token} pilihan=${askHit.index + 1}`);
+      try {
+        await currentSock.sendMessage(claim.ask.key.remoteJid, { delete: claim.ask.key });
+      } catch (error) {
+        console.warn("[TOMBOL] gagal menghapus pertanyaan:", error.message);
+      }
+      // Pesan tombol sudah dihapus; jawaban mengutip pesan pertanyaan yang tetap ada.
+      const quoted = claim.ask.questionSent?.key ? { quoted: claim.ask.questionSent } : undefined;
+      await currentSock.sendMessage(jid, { text: `✅ ${who} memilih: *${claim.option}*` }, quoted);
+    } else if (claim.duplicate) {
+      console.log(`[TOMBOL] userask ketukan dobel ditolak token=${askHit.token}`);
+      await currentSock.sendMessage(jid, { text: `⏱️ ${who}, pertanyaan itu sudah dijawab ${claim.ask.answered.by} (${claim.ask.answered.option}).` });
+    }
+    return;
+  }
+
   // /task hanyalah alias: isinya diperlakukan sebagai pesan yang ditujukan ke
   // bot dan masuk agent loop seperti mention biasa (Plan v2 M1).
   let forceAddressed = false;
@@ -888,6 +937,46 @@ async function runLegacyMessageFlow({
     }
     await sock.sendMessage(jid, { text: "♻️ Bot sedang di-restart...\nKode terbaru akan dimuat setelah bot kembali online." });
     setTimeout(() => rebootFn(), rebootDelay);
+    return;
+  }
+
+  // ===== DEBUG (khusus owner) =====
+  // /debug ngetik [off]: Grad melaporkan status mengetik owner di chat ini secara realtime
+  // (cek apakah WA benar mengirim presence ke bot; dasar fitur tunggu-yang-mengetik).
+  if (cmd === "/debug" || cmd.startsWith("/debug ")) {
+    if (!fromOwner) return;
+    const [, what, flag] = cmd.split(/\s+/);
+    if (what === "tombol") {
+      // Semua format native_flow, satu pesan per format (tidak tergantung fitur `tombol`).
+      await sock.sendMessage(jid, { text: `🔧 Kirim ${buttons.DEMO_FORMATS.length} format pesan bertombol (native_flow). Lihat mana yang tampil di HP-mu.` });
+      const { results = [], error } = await buttons.sendDemo(jid, { sock: activeSock || sock });
+      const lines = error ? [`❌ ${error}`] : results.map((r) => `${r.ok ? "✅" : "❌"} #${r.index} ${r.title}${r.ok ? "" : ` — ${r.error}`}`);
+      await sock.sendMessage(jid, { text: ["🔧 Hasil kirim (✅ = diterima server; tampil/tidaknya cek di HP):", ...lines].join("\n") });
+      return;
+    }
+    if (what === "userask") {
+      // /debug userask [Pertanyaan? | A | B | C] — tanpa isi = contoh bawaan.
+      const raw = text.replace(/^[/!]debug\s+userask\s*/i, "");
+      const parts = raw.split("|").map((part) => part.trim()).filter(Boolean);
+      const spec = parts.length >= 3
+        ? { question: parts[0], options: parts.slice(1) }
+        : { question: "Grad mau traktir, enaknya makan apa?", options: ["Bakso", "Mie ayam", "Soto"] };
+      const result = await buttons.sendAsk(jid, spec, { sock: activeSock || sock });
+      if (result.error) await sock.sendMessage(jid, { text: `❌ ${result.error}. Format: /debug userask Pertanyaan? | Pilihan A | Pilihan B` });
+      return;
+    }
+    if (what !== "ngetik") {
+      await sock.sendMessage(jid, { text: "Debug yang ada: /debug ngetik [off] (lapor status mengetikmu realtime), /debug tombol (semua format pesan bertombol), /debug userask [Pertanyaan? | A | B] (pertanyaan sekali jawab)" });
+      return;
+    }
+    if (flag === "off") {
+      const was = typing.stopDebug(jid);
+      await sock.sendMessage(jid, { text: was ? "🔧 debug ngetik dimatikan." : "🔧 debug ngetik memang belum nyala di chat ini." });
+      return;
+    }
+    const target = jid;
+    typing.startDebug(jid, typing.actorJids(m, jid), (line) => (activeSock || sock).sendMessage(target, { text: line }));
+    await sock.sendMessage(jid, { text: "🔧 debug ngetik nyala. Coba mulai mengetik — tiap statusmu berubah aku kabari. Matikan: /debug ngetik off (mati sendiri setelah 30 menit)." });
     return;
   }
 
@@ -965,18 +1054,18 @@ async function runLegacyMessageFlow({
       await sock.sendMessage(jid, { text: "⚠️ Perintah ini hanya bisa dipakai di dalam grup." });
       return;
     }
-    const meta = metadataCache || await sock.groupMetadata(jid);
     if (cmd === "/allow") {
       if (!data.allowedGroups.includes(jid)) {
         data.allowedGroups.push(jid);
         saveData();
       }
-      await sock.sendMessage(jid, { text: `✅ Bot *AKTIF* di grup *${meta.subject}*!\n\n🎮 Perintah:\n• /start — mulai game ping-pong\n• pong — pukul bolanya!\n• /score — lihat skor\n• /stop — hentikan game` });
+      // Owner 27 Nov: aktivasi cukup reaction, tanpa pesan ke grup.
+      await sock.sendMessage(jid, { react: { text: "✅", key: m.key } });
     } else {
       data.allowedGroups = data.allowedGroups.filter((g) => g !== jid);
       games.delete(jid);
       saveData();
-      await sock.sendMessage(jid, { text: `🔴 Bot *NONAKTIF* di grup *${meta.subject}*.` });
+      await sock.sendMessage(jid, { react: { text: "🔴", key: m.key } });
     }
     return;
   }
@@ -1096,16 +1185,10 @@ async function runLegacyMessageFlow({
   }
 
   // ----- GAME PING-PONG -----
+  // Owner 27 Nov: /start di grup cukup tanda "bot hidup" (reaction ✅), bukan
+  // memulai game ping-pong yang membanjiri grup dengan pesan.
   if (cmd === "/start") {
-    const g = games.get(jid);
-    if (g && g.rally > 0) {
-      await sock.sendMessage(jid, { text: "⚠️ Game masih berjalan! Kirim *pong* untuk memukul, atau /stop." });
-      return;
-    }
-    games.set(jid, { ball: 0, rally: 0, active: true, scores: {} });
-    await sock.sendMessage(jid, {
-      text: `🏓 *GAME PING-PONG DIMULAI!*\n\nBola dilambungkan... 🎾\nSiapa cepat, kirim *pong* untuk memukul!\nKesempatan gagal: 25% per pukulan.`,
-    });
+    await sock.sendMessage(jid, { react: { text: "✅", key: m.key } });
     return;
   }
 
@@ -1203,6 +1286,34 @@ async function runLegacyMessageFlow({
   });
 }
 
+// Semua bentuk JID pengirim (LID/PN) — kunci suara polling diturunkan dari JID persis.
+function pollActorJids(m, isGroup, chatJid) {
+  const key = m.key || {};
+  return isGroup
+    ? [key.participant, key.participantPn, key.participantAlt, key.senderPn, key.senderAlt]
+    : [chatJid, key.senderPn, key.senderAlt, key.remoteJidAlt];
+}
+
+function notePollVote(m, update, isGroup, chatJid) {
+  try {
+    const result = polls.recordVote({
+      update,
+      voterJids: pollActorJids(m, isGroup, chatJid),
+      voterId: getSenderNumber(m, isGroup, chatJid),
+      voterName: m.pushName || "",
+      messageId: m.key?.id || null,
+      ownJids: [sock?.user?.id, sock?.user?.lid],
+    });
+    if (!result && update?.pollCreationMessageKey?.id && polls.get(update.pollCreationMessageKey.id)) {
+      console.warn("[POLLING] suara tidak bisa dibuka untuk polling", update.pollCreationMessageKey.id);
+    }
+    return result;
+  } catch (error) {
+    console.warn("[POLLING] gagal mencatat suara:", error.message);
+  }
+  return null;
+}
+
 async function dispatchInboundMessage(m, {
   sock: customSock = null,
   lifecycle: customLifecycle = null,
@@ -1217,6 +1328,38 @@ async function dispatchInboundMessage(m, {
   const isGroup = jid.endsWith("@g.us");
   const text = getText(m);
   const isAllowedGroup = isGroup && data.allowedGroups.includes(jid);
+  // Polling: suara (pollUpdateMessage) hanya dicatat untuk rekap, tidak dievaluasi Grad;
+  // polling baru dicatat beserta kuncinya lalu lanjut sebagai pesan biasa "[polling: …]".
+  if (!isGroup || isAllowedGroup) {
+    const content = unwrapMediaWrappers(m.message) || {};
+    if (content.pollUpdateMessage) {
+      // Diagnosis suara Grad yang tidak muncul: bentuk pesan suara dari HP (nama field saja).
+      const shape = (value) => (value && typeof value === "object" && !Buffer.isBuffer(value) && !(value instanceof Uint8Array) ? Object.keys(value).filter((k) => value[k] != null) : []);
+      console.log(`[POLLING] bentuk suara masuk: atas=${shape(m.message).join(",")} vote=${shape(content.pollUpdateMessage).join(",")} key=${shape(content.pollUpdateMessage.pollCreationMessageKey).join(",")} ctx=${shape(m.message.messageContextInfo).join(",")}`);
+      const voted = notePollVote(m, content.pollUpdateMessage, isGroup, jid);
+      // Suara member dicatat ke riwayat atas nama pemilih (owner 28 Nov: Grad perlu tahu siapa
+      // memilih apa), TANPA memanggil Decider/GLM: suara cuma klik, jadi tidak boleh memicu
+      // panggilan model (cegah spam). Klik beruntun satu orang digabung sampai tenang
+      // (polls.noteVoteActivity) lalu jadi satu baris; Grad membacanya di pesan berikutnya.
+      if (voted && !voted.own) {
+        const voterPhone = getSenderNumber(m, isGroup, jid);
+        if (isGroup || memoryStore.canDirectMessage(voterPhone)) {
+          polls.noteVoteActivity({
+            poll: voted.poll,
+            voterId: voterPhone,
+            options: voted.options,
+            context: { historyKey: isGroup ? jid : `dm:${memoryStore.normalizePhone(voterPhone)}`, sender: m.pushName || phoneIdentity(voterPhone) },
+          });
+        }
+      }
+      return null;
+    }
+    if (polls.pollFromMessage(m.message)) {
+      polls.register({ chatId: jid, scope: isGroup ? jid : `${getSenderNumber(m, false, jid)}@s.whatsapp.net`, key: m.key, message: m.message, creatorJids: pollActorJids(m, isGroup, jid), creatorName: m.pushName || "" });
+    }
+  } else if (unwrapMediaWrappers(m.message)?.pollUpdateMessage) {
+    return null;
+  }
   let earlyMedia = null;
   if (!text) {
     if (isGroup && !isAllowedGroup) return null;
@@ -1224,7 +1367,12 @@ async function dispatchInboundMessage(m, {
     // Stiker tetap dicatat koleksi walau unduhan untuk AI gagal; voice note
     // diproses "telinga" Grad di runLegacyMessageFlow.
     const content = unwrapMediaWrappers(m.message) || {};
-    if (!earlyMedia && !content.stickerMessage && !content.audioMessage && !documentMeta(content.documentMessage)) return null;
+    if (!earlyMedia && !content.stickerMessage && !content.audioMessage && !documentMeta(content.documentMessage)) {
+      // Jenis pesan yang belum dikenali (mis. format polling baru) tercatat namanya saja.
+      const kinds = Object.keys(content).filter((k) => content[k] != null && !["messageContextInfo", "senderKeyDistributionMessage"].includes(k));
+      if (kinds.length && !kinds.every((k) => ["protocolMessage", "reactionMessage"].includes(k))) console.log(`[PESAN] jenis tidak dikenali dilewati: ${kinds.join(",")}`);
+      return null;
+    }
   }
 
   // identitas pengirim

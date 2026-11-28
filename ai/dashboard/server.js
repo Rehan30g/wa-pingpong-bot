@@ -227,6 +227,16 @@ function createDashboard({ context = {}, host, port, token } = {}) {
       return cancelled ? { ok: true } : [404, { error: "job_tidak_ada" }];
     },
 
+    "GET /api/dangling": async () => {
+      const dangling = require("../agent/dangling");
+      return { mode: dangling.danglingConfig().mode, records: dangling.listRecords(150), pending: dangling.pending() };
+    },
+    "POST /api/dangling/rate": async (body) => {
+      const rating = body.rating === "pas" || body.rating === "tidak_pas" ? body.rating : null;
+      const result = require("../agent/dangling").rate(String(body.id || ""), rating);
+      return result.ok ? result : [400, result];
+    },
+
     "GET /api/settings": async () => ({ settings: runtimeSettings.listSettings() }),
     "POST /api/settings": async (body) => {
       const result = runtimeSettings.setSetting(String(body.key || ""), body.value);

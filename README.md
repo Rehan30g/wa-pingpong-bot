@@ -16,13 +16,16 @@ Voice note ─► Gemini Flash Lite (telinga) ─► transkrip ─► Jev/GLM
 | Dengar voice note | kirim VN "grad besok rapat jam berapa?" | `audio` |
 | Lihat gambar/video | reply foto "@Grad ini error apa?" | `media` |
 | Koleksi stiker sendiri | "@Grad simpan stiker ini", "kirim stiker dong", "hapus stiker itu" (owner/admin), sesekali membalas pakai stiker | `stiker` |
-| Pengingat & jadwal (sekali/berulang, WIT) | "ingetin grup besok jam 8 rapat", "tiap Senin jam 7 cariin jadwal bola" | `reminder` |
+| Pengingat & jadwal (sekali/berulang, WIT); permintaan ambigu ditanya dulu, dikoreksi = batal, saat jatuh tempo Grad cek situasi dulu | "ingetin grup besok jam 8 rapat", "tiap Senin jam 7 cariin jadwal bola" | `reminder` |
 | Ingat fakta & catatan | "inget ya aku alergi udang", "catat keputusan rapat tadi" | `memori` |
 | Edit video/GIF/audio (FFmpeg) | "jadiin stiker video ini, 3 detik pertama, tulis GAS", "ambil audionya jadi mp3" | `edit_media` |
 | Python: hitung, grafik, QR, API | "bikin grafik kurs USD/IDR 7 hari terakhir", "bikinin QR buat link ini" | `python` |
 | Tugas latar panjang (subagent) | "riset mendalam bandingin 3 laptop gaming + grafik harga" | `latar` |
 | Ikut nimbrung / bantu tanpa dipanggil | Grad kadang menimpali candaan (sering pakai stiker) atau menjawab pertanyaan terbuka | `sosial` |
+| Tanggapi pertanyaan/minta pendapat yang tidak dijawab siapa pun (tunggu sesuai suhu grup; default shadow = hanya dicatat di dashboard) | "guys enaknya nama usaha gw A atau B" lalu sepi 20 menit | `sosial` |
 | Baca & buat dokumen | kirim PDF/Word/PPT/Excel lalu "ringkas ini", "slide berapa bahas anggaran?"; "jadiin notulen tadi PDF", "bikin 5 slide dari riset tadi", "export ke excel" (PDF hasil scan dibaca OCR) | `dokumen` |
+| Polling | "bikinin polling futsal jam 4 atau 5", "hasil polling gimana", "grad ikut vote dong" (voting ketua/uang tidak pernah dipilih Grad) | `polling` |
+| Pesan bertombol (eksperimental, mati default) | "grad kasih pilihan pakai tombol", "kirim link pendaftaran pakai tombol" | `tombol` |
 | Skill siap pakai | "250 dolar berapa rupiah?", "cuaca jayapura besok", "maghrib jam berapa", "patungan dong: …", "qr wifi RumahKita pw …", "bikin notulen rapat tadi" | `skill` |
 | Hasil ke DM peminta | "kirim ke DM aku aja" | — |
 
@@ -41,10 +44,10 @@ Hentikan tugas yang sedang jalan: "stop"/"batal". Minta Grad berhenti nimbrung: 
 
 | Siapa | Perintah |
 |---|---|
-| Semua | `/menu`, `/react <emoji>`, `/qr <teks>`, `/s` (reply gambar → stiker), `/fitur` (status fitur grup), game `/start` `pong` `/score` `/stop` |
+| Semua | `/menu`, `/react <emoji>`, `/qr <teks>`, `/s` (reply gambar → stiker), `/fitur` (status fitur grup), `/start` (cek bot hidup: reaction ✅) |
 | Owner, admin grup, pemegang veto | `/memory`, `/clear`, `/reset` |
 | Admin grup (via DM ke Grad) | `/grup`, `/fitur <no>`, `/fitur <no> <fitur> on\|off` |
-| Owner | `/agent status\|on\|off\|clear`, `/agent social on\|off`, `/stiker` (+ `lihat\|buang <id>`, `kurasi`, `review`), `/fitur global [<fitur> kunci\|buka]`, `/allow`, `/deny`, `/veto` `/unveto` `/veto list`, `/owner`, `/verify`, `/reboot` |
+| Owner | `/agent status\|on\|off\|clear`, `/agent social on\|off`, `/stiker` (+ `lihat\|buang <id>`, `kurasi`, `review`), `/fitur global [<fitur> kunci\|buka]`, `/allow`, `/deny`, `/veto` `/unveto` `/veto list`, `/owner`, `/verify`, `/reboot`, `/debug ngetik [off]`, `/debug tombol`, `/debug userask [Pertanyaan? \| A \| B]` |
 
 `/task <permintaan>` masih diterima sebagai alias mention.
 
@@ -83,4 +86,4 @@ Hentikan tugas yang sedang jalan: "stop"/"batal". Minta Grad berhenti nimbrung: 
 npm test
 ```
 
-Tes tidak pernah memakai API key asli. Validasi dengan API nyata (tanpa WhatsApp): `npm run simulate:agent`, `npm run simulate:skills`, `npm run simulate:documents -- <file>`, `npm run probe:tools`, `npm run probe:audio -- <file>`. Dokumen overhaul v1 (arsip) ada di [`docs/overhaul/`](./docs/overhaul/).
+Tes tidak pernah memakai API key asli. Validasi dengan API nyata (tanpa WhatsApp): `npm run simulate:agent`, `npm run simulate:skills`, `npm run simulate:documents -- <file>`, `npm run simulate:schedules`, `npm run simulate:dangling`, `npm run simulate:polls`, `npm run probe:tools`, `npm run probe:audio -- <file>`. Dokumen overhaul v1 (arsip) ada di [`docs/overhaul/`](./docs/overhaul/).

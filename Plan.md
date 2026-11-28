@@ -294,6 +294,29 @@ Setiap milestone baru dianggap **selesai** kalau:
   - "tiap Senin jam 7 cariin jadwal bola minggu ini"
   - "jadwal apa aja yang aktif?" / "batalin yang rapat"
 
+### M3b · Perencana jadwal: lihat situasi dulu (27 Nov 2026)
+
+> **Status 27 Nov 2026: kode selesai + tes + divalidasi API nyata (`simulate:schedules` 30/30), tinggal demo WA.** Pemicu: insiden 27/11 ("ingetin tiap malem" → jadwal salah, dikoreksi "Lah ga gitu", tetap aktif). Rancangan disepakati 3 spesialis (HCI, analis percakapan, arsitek); model dipilih lewat benchmark (DeepSeek V4.1 Flash tanpa reasoning).
+
+- Tanya dulu bila permintaan jadwal ambigu; batal otomatis saat peminta mengoreksi; pre-flight saat jatuh tempo (kirim/sesuaikan/tunda/tanya/diam/batal). Detail: AGENTS.md "Perencana jadwal".
+- **Demo:** "ingetin tiap malem @Grad" (Grad bertanya isinya) → jawab → "Lah ga gitu" (jadwal batal) · jadwal "TO di rumah A" lalu grup pindah ke rumah B → pengingat menyebut rumah B.
+- **Berikutnya (belum):** buku urusan terstruktur + status kepastian, tarik ulang saat pesan baru menyentuh urusan, mode bayangan untuk H-1/penutup/inisiatif spontan dengan profil ritme per grup.
+
+### M5c · Polling WhatsApp (28 Nov 2026)
+
+> **Status 28 Nov 2026: kode + tes + validasi API nyata (`simulate:polls` 10/10). Belum diuji ikut memilih di WA sungguhan.** Pemicu owner: "Grad bisa mengisi polling ga? Atau buat polling".
+
+- Baca polling (teks riwayat), buat polling sungguhan, rekap suara (siapa pilih apa), ikut memilih bila diminta; voting ketua/uang bersama tidak pernah dipilih. Detail: AGENTS.md "Polling".
+- **Demo:** "grad bikinin polling futsal jam 4, 5, atau 7" → polling WA; "hasil polling gimana" → "Kafe Senja 2 (Mira, Bima)…"; "grad ikut vote dong" → suara Grad muncul di polling.
+
+### M5b · Pesan menggantung: sesegera tapi bukan langsung (27 Nov 2026)
+
+> **Status 27 Nov 2026: kode + tes + validasi API nyata (`simulate:dangling` 24/24, alur live lolos). Jalan di mode shadow; live setelah owner menilai catatan 1–2 minggu di dashboard.** Pemicu owner: member X sering minta opini/saran tapi tidak ada yang menjawab.
+
+- Waktu tunggu mengikuti suhu grup (panas ±5, hangat ±10, dingin ±20 menit), bukan angka tetap; perencana DeepSeek menilai mengundang tanggapan / tertimbun / sengaja dilewati dan menulis draf. Kuota 1/orang & 2/grup per hari. Detail: AGENTS.md "Pesan menggantung".
+- **Shadow → live:** tab dashboard Menggantung (nilai pas/tidak pas); ganti `AGENT_DANGLING_MODE` ke `live` di Pengaturan. Di live, balasan instan Decider untuk pesan yang tidak memanggil Grad ditunda.
+- **Demo:** "guys gw lagi mikir nama usaha kopi… antara A atau B" tanpa balasan → ±20 menit kemudian (grup sepi) Grad memberi pendapat singkat mengutip pesan itu; update omzet/pamer/curhat tidak ditanggapi.
+
 ### M4b · Workspace, Python sandbox & skill
 
 > **Status 27 Sep 2026: Python sandbox selesai tanpa Docker (Pyodide + permission model Node), divalidasi API nyata: QR, cicilan anuitas, grafik kurs USD/IDR dari API frankfurter. Uji pembobolan (.env, run_js, spawn, fetch langsung, mount, SSRF, loop) semua tertahan.** **Update malam 27 Sep: `python` kini aktif default (keluhan "Grad nggak punya tool QR"), dan 11 skill bawaan jalan (use_skill + indeks di prompt), divalidasi API nyata: QR teks/WiFi, kurs, cuaca, jadwal sholat, patungan, cicilan flat.** **Update 27 Sep: dukungan dokumen — baca PDF/DOCX/PPTX/XLSX/CSV (read_document, cache, query/pages), OCR PDF scan via Gemini, buat PDF/Word/slide/Excel lewat run_python + 5 skill; divalidasi API nyata.** Belum: tools `ws_*` terpisah dan `write_skill` (skill buatan Grad + persetujuan owner).

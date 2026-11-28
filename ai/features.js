@@ -18,6 +18,9 @@ const FEATURES = {
   edit_media: { label: "Edit video/audio/GIF & stiker animasi", default: true, available: true },
   sosial: { label: "Nimbrung tanpa dipanggil", default: true, available: true },
   dokumen: { label: "Baca & buat dokumen (PDF, Word, PPT, Excel)", default: true, available: true },
+  polling: { label: "Polling (baca, buat, rekap, ikut memilih)", default: true, available: true },
+  // Eksperimental (28 Nov, owner): tombol native_flow tidak resmi untuk akun biasa, bisa tampil "tidak didukung".
+  tombol: { label: "Pesan bertombol (eksperimental)", default: false, available: true },
   workspace: { label: "File workspace grup", default: false, available: false, lockedByDefault: true },
   // Python aktif default: sandbox sudah terisolasi (tanpa file bot, env, atau jaringan langsung).
   python: { label: "Python sandbox (hitung, grafik, QR, API)", default: true, available: true },

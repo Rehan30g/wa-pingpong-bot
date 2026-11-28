@@ -62,6 +62,15 @@ function recordAudio({ cost = 0 } = {}, at = Date.now()) {
   return usage;
 }
 
+// Panggilan perencana jadwal (ai/agent/planner.js) ikut dihitung ke biaya harian.
+function recordPlanner({ cost = 0 } = {}, at = Date.now()) {
+  const usage = today(at);
+  usage.planner = (usage.planner || 0) + 1;
+  usage.cost = Number((usage.cost + cost).toFixed(6));
+  save(usage);
+  return usage;
+}
+
 function maskChat(chatId) {
   const value = String(chatId || "");
   if (value.endsWith("@g.us")) return `grup:${value.slice(-8, -5)}`;
@@ -73,7 +82,7 @@ function logTask(chatId, result) {
   const tools = Object.entries(result.toolCounts || {}).map(([name, count]) => `${name}×${count}`).join(",") || "-";
   activity.record("task", { chat: chatId, status: result.status, steps: result.steps, tools: result.toolCounts || {}, tokens: result.usage?.tokens || 0, cost: result.usage?.cost || 0, durationMs: result.durationMs });
   const models = (result.models || []).map((model) => String(model).split("/").pop()).join("+") || "-";
-  console.log(`[AGENT] chat=${maskChat(chatId)} status=${result.status} model=${models} langkah=${result.steps} tools=${tools} token=${result.usage?.tokens || 0} biaya=$${(result.usage?.cost || 0).toFixed(4)} durasi=${result.durationMs}ms`);
+  console.log(`[AGENT] chat=${maskChat(chatId)} status=${result.status} model=${models} langkah=${result.steps} tools=${tools} token=${result.usage?.tokens || 0} cache=${result.usage?.prompt ? `${Math.round(100 * (result.usage.cached || 0) / result.usage.prompt)}%` : "-"} biaya=$${(result.usage?.cost || 0).toFixed(4)} durasi=${result.durationMs}ms`);
 }
 
-module.exports = { budgetConfig, dailyBudgetLeft, logTask, maskChat, recordAudio, recordTask, today };
+module.exports = { budgetConfig, dailyBudgetLeft, logTask, maskChat, recordAudio, recordPlanner, recordTask, today };

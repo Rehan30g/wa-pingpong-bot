@@ -4,8 +4,9 @@
   "description": "Bot WhatsApp game ping-pong (Baileys) dengan verifikasi owner via kode terminal",
   "main": "index.js",
   "scripts": {
+    "postinstall": "node scripts/patch-baileys.js",
     "start": "node index.js",
-    "test": "node --test test/bot.test.js test/ai.test.js test/agent.test.js test/foundation.test.js test/runtime-storage.test.js test/runtime-recovery.test.js test/runtime-lifecycle.test.js test/autonomous-task-loop.test.js test/media-web.test.js test/web-search.test.js test/headless-agent.test.js test/stickers.test.js test/agent-loop.test.js test/sticker-collection.test.js test/features.test.js test/dashboard.test.js test/schedules.test.js test/notebook.test.js test/proactive.test.js test/python-sandbox.test.js test/media-edit.test.js test/dm-relay.test.js test/background.test.js test/skills.test.js test/documents.test.js test/motion.test.js test/dm-group.test.js test/video-watch.test.js test/decency.test.js test/identity-models.test.js",
+    "test": "node --test test/bot.test.js test/ai.test.js test/agent.test.js test/foundation.test.js test/runtime-storage.test.js test/runtime-recovery.test.js test/runtime-lifecycle.test.js test/autonomous-task-loop.test.js test/media-web.test.js test/web-search.test.js test/headless-agent.test.js test/stickers.test.js test/agent-loop.test.js test/sticker-collection.test.js test/features.test.js test/dashboard.test.js test/schedules.test.js test/dangling.test.js test/history-store.test.js test/polls.test.js test/typing.test.js test/buttons.test.js test/notebook.test.js test/proactive.test.js test/python-sandbox.test.js test/media-edit.test.js test/dm-relay.test.js test/background.test.js test/skills.test.js test/documents.test.js test/motion.test.js test/dm-group.test.js test/video-watch.test.js test/decency.test.js test/identity-models.test.js",
     "simulate:ai": "node scripts/simulate-ai.js",
     "simulate:burst": "node scripts/simulate-burst.js",
     "simulate:memory": "node scripts/simulate-memory.js",
@@ -24,7 +25,12 @@
     "simulate:agent": "node scripts/simulate-agent-loop.js",
     "dashboard:link": "node scripts/dashboard-link.js",
     "python:setup": "node scripts/python-setup.js",
-    "bench:decision": "node scripts/benchmark-decision.js"
+    "bench:decision": "node scripts/benchmark-decision.js",
+    "simulate:schedules": "node scripts/simulate-schedules.js",
+    "simulate:dangling": "node scripts/simulate-dangling.js",
+    "simulate:polls": "node scripts/simulate-polls.js",
+    "simulate:buttons": "node scripts/simulate-buttons.js",
+    "probe:cache": "node scripts/probe-cache.js"
   },
   "dependencies": {
     "@libsql/client": "0.18.0",

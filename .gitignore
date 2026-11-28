@@ -35,3 +35,9 @@ data/workspace/
 data/bench/
 data/logs/
 auth.backup-*/
+
+data/dangling-log.jsonl
+data/chat-history.json
+data/chat-history.json.tmp
+data/polls.json
+data/polls.json.tmp
