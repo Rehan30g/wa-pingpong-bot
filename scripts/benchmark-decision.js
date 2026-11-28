@@ -14,6 +14,13 @@ const MODELS = {
   // Liquid D1 (rilis 30 Sep 2026), endpoint keputusan yang sama dengan Jev.
   d1: { id: "liquid/d1", kind: "decision" },
   "d1-choice": { id: "liquid/d1", kind: "decision", format: "choice" },
+  // Perplexity Decider v1.2 (26 Nov 2026): 4B (flash) dan 27B, kontrak API sama dengan Jev.
+  "pplx-flash": { id: "perplexity/pplx-decider-flash-v1.2", kind: "decision" },
+  pplx: { id: "perplexity/pplx-decider-v1.2", kind: "decision" },
+  "pplx-13": { id: "perplexity/pplx-decider-v1.3:free", kind: "decision" },
+  msft: { id: "microsoft/microsoft-decision-1.1", kind: "decision" },
+  gemini: { id: "google/gemini-decision-1", kind: "decision" },
+  luna: { id: "openai/gpt-6-luna-decisions", kind: "decision" },
   solar: { id: "upstage/solar-decide", kind: "decision" },
   tev: { id: "togethercomputer/tev1-4b-experimental", kind: "decision" },
   mercury: { id: "inception/mercury-decide:free", kind: "decision" },

@@ -6,6 +6,7 @@ const { parseFinalReply } = require("./format");
 const { formatWit } = require("./schedules");
 const skillLibrary = require("../skills");
 const featureSettings = require("../features");
+const { chatBubbles } = require("../humanize");
 
 function envNumber(name, fallback) {
   const raw = process.env[name];
@@ -29,6 +30,15 @@ function loopConfig() {
 }
 
 // Teks tanpa huruf/angka sama sekali (hanya emoji, spasi, tanda baca).
+const DELIVERY_META = /\b(?:di\s*atas|udah|udh|sudah|dah|kirim|kukirim|dikirim|terkirim|bikin|kubikin|dibikin|tombol|polling|poll|voting|vote|ketuk|klik|pencet|pilih(?:\s+aja|\s+ya)?)\b/i;
+function isDeliveryChatter(text) {
+  const value = String(text || "").trim();
+  if (!value) return false;
+  if (/^[(\[][^()\[\]]{0,80}[)\]]$/.test(value)) return true;
+  if (value.length <= 80) return true;
+  return value.length <= 200 && DELIVERY_META.test(value) && !/\d{3,}|https?:\/\//.test(value);
+}
+
 function isEmojiOnly(text) {
   const value = String(text || "").trim();
   return Boolean(value) && !/[\p{L}\p{N}]/u.test(value);
@@ -60,11 +70,19 @@ const STYLE_GUIDE = [
   "Sesuaikan BENTUK jawaban dengan isinya (format WhatsApp: tebal pakai *satu bintang*, daftar pakai •; tanpa heading, tabel, atau link Markdown):",
   "(1) Obrolan, candaan, konfirmasi: super pendek gaya chat (beberapa kata sampai satu kalimat), tanpa format.",
   "(2) Satu fakta/jawaban tunggal: satu atau dua kalimat, angka atau jawaban kuncinya boleh *tebal*.",
-  "(3) Informasi dengan 2 data atau lebih (harga beberapa varian, perbandingan, langkah, jadwal, daftar, ringkasan): kalimat pembuka pendek gaya chat yang langsung menjawab inti, lalu satu poin per baris diawali • dengan label *tebal* di depan (ejaan & kapital rapi), lalu kesimpulan/saran satu baris (celetukan hanya sesekali, kalau ada bahan nyata). Pisahkan bagian dengan baris kosong. Tiap poin pendek (idealnya kurang dari 60 karakter). Jangan menjejalkan beberapa angka dalam satu kalimat panjang.",
+  "(3) Informasi dengan beberapa data (harga beberapa varian, perbandingan, langkah, jadwal): boleh satu poin per baris diawali •, tiap poin pendek. Tanpa kalimat pembuka yang basa-basi, tanpa kesimpulan, tanpa celetukan penutup; sertakan saran hanya kalau memang ditanya 'mending mana'. Kalau datanya cuma 2–3 dan muat di satu kalimat, tulis satu kalimat saja.",
   "Langkah-langkah boleh bernomor (1. 2. 3.). Jangan membuka dengan basa-basi atau mengulang pertanyaan.",
-  "Kalau memakai sumber web, taruh maksimal 2 URL polos di baris terakhir.",
-  "Contoh bentuk (3), Budi tanya 'grad bandingin iphone 15 sama samsung s24 dong, mending mana buat foto':\nbuat foto dua-duanya oke sih, beda karakter aja:\n\n• *iPhone 15*: warna natural, video paling stabil\n• *Galaxy S24*: warna cerah, zoom 3x lebih jauh\n• *Harga*: S24 ±Rp1 juta lebih murah\n\nkalo sering foto konser/zoom ambil S24, kalo lebih sering bikin video iPhone 15",
+  "Kalau memakai sumber web, taruh maksimal 1 URL polos di baris terakhir, hanya kalau berguna.",
+  // Diletakkan di akhir prompt karena aturan di persona saja masih sering dilanggar (probe 26 Nov).
+  "Saat member beda pendapat/berselisih: tetap ikut bicara dengan isi (poin dua sisi, pilihan ketiga versimu sendiri, info, atau pertanyaan), jangan menolak ikut; jangan pernah menyebut nama orang sebagai pihak yang benar, salah, atau yang memulai; fakta disebut sebagai fakta saja.",
+  "Contoh bentuk (3), Budi tanya 'grad bandingin iphone 15 sama samsung s24 dong, mending mana buat foto':\n• iPhone 15: warna natural, video lebih stabil\n• S24: warna lebih cerah, zoom 3x\n• S24 ±Rp1 juta lebih murah\nbuat zoom ambil S24, buat video iPhone",
 ].join("\n");
+
+// Jam sekarang sengaja TIDAK di system prompt: nilainya berubah tiap menit dan memutus
+// prompt cache untuk semua yang ada di belakangnya. Ditaruh di akhir pesan pengguna.
+function clockLine(at = Date.now()) {
+  return `Waktu sekarang: ${formatWit(at)}.`;
+}
 
 // Instruksi tambahan untuk system prompt GLM di mode agen (grup dan DM).
 function agentInstructions({ maxReplyChars, maxTaskReplyChars = loopConfig().maxTaskReplyChars, hasAudio = false, hasStickers = false, canSaveStickers = false, canReact = false, toolsDisabled = false, features = null, explainOff = true } = {}) {
@@ -72,9 +90,9 @@ function agentInstructions({ maxReplyChars, maxTaskReplyChars = loopConfig().max
   const on = (name) => !features || features.has(name);
   const skills = !toolsDisabled && on("skill") ? skillLibrary.forFeatures(features) : null;
   // Kemampuan yang dimatikan disebut apa adanya, supaya Grad tidak bilang "aku nggak punya tool".
-  const off = features && explainOff ? featureSettings.availableFeatures().filter((name) => !features.has(name)).map((name) => featureSettings.FEATURES[name].label) : [];
+  const off = features && explainOff ? featureSettings.availableFeatures().filter((name) => !features.has(name) && featureSettings.FEATURES[name].default !== false).map((name) => featureSettings.FEATURES[name].label) : [];
   return [
-    `Waktu sekarang: ${formatWit(Date.now())}. Grup ini memakai WIT; kalau sumber memakai WIB, tulis jamnya dalam WIT (WIB + 2 jam). Tiap pesan di riwayat diberi jam WIT: pakai itu untuk menyebut waktu dengan benar (beberapa menit lalu = "barusan/tadi", hari ini = "tadi pagi/siang", hanya bertanda kemarin = "kemarin"); isi memori ringkasan waktunya tidak pasti, jadi jangan sebut "kemarin" untuknya.`,
+    `Grup/chat ini memakai WIT; waktu sekarang tertulis di baris "Waktu sekarang" di akhir pesan pengguna; kalau sumber memakai WIB, tulis jamnya dalam WIT (WIB + 2 jam). Tiap pesan di riwayat diberi jam WIT: pakai itu untuk menyebut waktu dengan benar (beberapa menit lalu = "barusan/tadi", hari ini = "tadi pagi/siang", hanya bertanda kemarin = "kemarin"); isi memori ringkasan waktunya tidak pasti, jadi jangan sebut "kemarin" untuknya.`,
     !toolsDisabled && on("memori") ? "Kalau ada yang minta diingat ('inget ya…'), pakai remember; untuk catatan ('catat…', 'catatan kemarin apa aja') pakai note_write/note_list/note_read, dan summarize_history bila perlu merangkum obrolan dulu. Fakta yang kamu ingat di chat ini ada di konteks; kalau butuh yang lain pakai recall. Gunakan fakta itu secara natural (mis. hindari makanan yang membuat seseorang alergi)." : "",
     !toolsDisabled && on("reminder") ? "Untuk permintaan pengingat atau jadwal ('ingetin', 'tiap Senin jam 7', 'jadwal apa aja', 'batalin yang rapat') pakai schedule/list_schedules/cancel_schedule; hitung tanggal dari waktu sekarang, konfirmasi waktunya dalam WIT, dan jangan mengaku sudah menjadwalkan kalau tool belum berhasil. Untuk tugas berulang yang butuh mencari/merangkum saat waktunya, pakai kind 'task'." : "",
     toolsDisabled
@@ -82,13 +100,9 @@ function agentInstructions({ maxReplyChars, maxTaskReplyChars = loopConfig().max
       : [
         "Kamu punya tools. Untuk obrolan biasa JANGAN pakai tools, langsung jawab.",
         "Kalau pesan yang kamu tanggapi tidak pantas dijawab sama sekali (didesak ngobrol mesum setelah kamu tegur, minta konten porno, pelecehan, pancingan menghina orang), panggil stay_silent; jangan pakai untuk pertanyaan biasa.",
-        canReact ? "Kamu sendiri yang memilih bentuk tanggapan: teks, stiker, atau cukup reaction lewat tool react (lalu jawaban akhir KOSONG) untuk pengakuan singkat tanpa permintaan seperti 'oke', 'sip', 'makasih', atau tawa. Pesan singkat yang berisi permintaan ('iyap, simpan dong', 'oke kirim', 'boleh, lanjut') WAJIB dikerjakan, bukan cuma diberi reaction. Kalau pengguna mengajak main/tebak-tebakan atau bilang akan mengirim sesuatu, jawab singkat bahwa kamu siap; jangan menebak atau mengirim stiker sebelum hal itu dikirim." : "",
         on("web")
           ? "Pakai web_search untuk fakta terbaru, harga, berita, jadwal, skor, atau hal yang kamu tidak yakin. Boleh mencari beberapa kali dan membandingkan. Pakai web_fetch untuk membaca link yang dikirim pengguna sebelum merangkumnya; jangan menebak isi link."
           : "Pencarian dan pembacaan web dimatikan admin di chat ini: jangan mengaku sudah mengecek internet, jujur kalau butuh data terbaru, dan jangan menebak isi link.",
-        hasAudio && on("audio") ? `Voice note di riwayat sudah ditranskrip. Pakai listen_audio hanya kalau butuh detail yang tidak ada di transkrip (lagu, nada, suara latar). Judul lagu dari listen_audio hanyalah tebakan${on("web") ? ": verifikasi dengan web_search memakai potongan liriknya sebelum menyebut judul" : ""}.` : "",
-        hasStickers && on("stiker") ? "Kamu punya koleksi stiker sendiri (daftar 'Koleksi stiker') dan suka memakainya seperti member grup biasa. Saat obrolan santai, bercanda, menggoda, curhat ringan, bosan, senang, atau cukup dibalas ekspresi, UTAMAKAN membalas dengan stiker yang maknanya cocok lewat send_sticker: placement 'only' sebagai pengganti balasan (jawaban akhirmu harus kosong, tanpa teks maupun emoji), atau 'after_text' sebagai pelengkap teks yang memang berisi. Kira-kira satu dari tiga balasan santai pantas memakai stiker. Kalau pengguna hanya memintamu mengirim/memakai stiker, selalu pakai 'only'. Jangan pakai stiker untuk jawaban informatif atau topik serius (duka, konflik, kesehatan). Kalau diminta menghapus/membuang stiker dari koleksimu, pakai remove_sticker (all=true untuk semua); jangan bilang kamu tidak bisa." : "",
-        canSaveStickers && on("stiker") ? "Kalau ada yang memintamu menyimpan stiker (me-reply stiker atau menunjuk pesan #), pakai save_sticker: lihat stikernya dulu, nilai keamanannya jujur, beri label dan mood yang pas. Kalau diminta menyimpan beberapa stiker, lihat SETIAP stiker (yang tidak terlampir ambil dengan get_chat_media) dan beri label dari gambarnya masing-masing; jangan menyalin label stiker lain. Untuk stiker animasi/GIF, gambar yang kamu lihat hanya satu frame: tentukan makna dan mood dari deskripsi gerakannya (tertulis 'gerakan: …' di riwayat atau hasil get_chat_media). Kalau diminta langsung memakainya, setelah tersimpan kirim dengan send_sticker. Jangan menyimpan stiker yang tidak diminta lewat tool ini." : "",
         // Kasus Ghost hunter emas & validasi 2 Okt: dihitung di kepala, untung 97rb jadi "rugi 97rb".
         on("python") ? "Hitungan UANG (untung/rugi, modal, margin, patungan, cicilan, total belanja) WAJIB dihitung dengan run_python, jangan di kepala; tulis rumusnya (pemasukan − modal) dan tanda untung/rugi dari hasil kode. Pertahankan satuan pengguna: kalau dia menulis '245' maksudnya 245rb, jawab '97rb' atau '4,94 jt', jangan 'Rp97' atau 'Rp4.940'. Untuk hitungan lain yang perlu presisi, olah data, grafik, gambar, QR, atau memanggil API web, pakai run_python (gambar yang disimpan ke out/ otomatis terkirim tepat di bawah pesanmu; jangan kirim ulang lewat teks). Jelaskan hasilnya singkat." : "",
         on("edit_media") ? "Untuk mengolah video/GIF/audio/stiker kiriman (jadiin stiker, potong, kompres, ambil lagu/frame, tambah teks, percepat, gabung) pakai media_edit dengan entry_id pesan medianya; hasil terkirim di bawah pesanmu, jadi cukup satu kalimat pengantar. Pilih sumber dengan teliti: pesan yang di-reply; kalau tidak ada, media terbaru dari peminta yang JENISNYA cocok ('video ini', 'audionya', 'ambil lagunya' = video/GIF terakhir, bukan voice note, kecuali voice note disebut jelas). Untuk mengolah hasil yang sudah kamu kirim (mis. 'QR tadi jadiin stiker'), pakai sources {file: 'out/<nama>'} dari folder kerja; JANGAN membuat ulang file itu dengan run_python." : "",
@@ -107,7 +121,15 @@ Kalau permintaan cocok dengan salah satu skill, panggil use_skill dengan namanya
     "Kalau balasan perlu mengutip pesan tertentu, awali jawaban dengan penanda [[reply:#<nomor>]] (nomor # dari riwayat). Tanpa penanda berarti pesan biasa tanpa kutipan; jangan otomatis mengutip pesan terbaru.",
     "Jangan menjanjikan akan mengirim sesuatu nanti; selesaikan tugasnya sekarang di jawaban ini.",
     "Jangan pernah bilang sudah mencatat, mengingat, menjadwalkan, menyimpan, atau membatalkan sesuatu kalau tool untuk itu belum berhasil dipanggil di balasan ini. Kalau tidak diminta mencatat, cukup tanggapi seperlunya.",
-  ].join(" ");
+    // Prompt cache (28 Nov): bagian yang berubah per pesan ditaruh paling akhir, supaya
+    // awalan system prompt yang sama di setiap panggilan bisa dibaca dari cache provider.
+    ...[
+      !toolsDisabled && (canReact ? "Kamu sendiri yang memilih bentuk tanggapan: teks, stiker, atau cukup reaction lewat tool react (lalu jawaban akhir KOSONG) untuk pengakuan singkat tanpa permintaan seperti 'oke', 'sip', 'makasih', atau tawa. Pesan singkat yang berisi permintaan ('iyap, simpan dong', 'oke kirim', 'boleh, lanjut') WAJIB dikerjakan, bukan cuma diberi reaction. Kalau pengguna mengajak main/tebak-tebakan atau bilang akan mengirim sesuatu, jawab singkat bahwa kamu siap; jangan menebak atau mengirim stiker sebelum hal itu dikirim." : ""),
+      !toolsDisabled && (hasAudio && on("audio") ? `Voice note di riwayat sudah ditranskrip. Pakai listen_audio hanya kalau butuh detail yang tidak ada di transkrip (lagu, nada, suara latar). Judul lagu dari listen_audio hanyalah tebakan${on("web") ? ": verifikasi dengan web_search memakai potongan liriknya sebelum menyebut judul" : ""}.` : ""),
+      !toolsDisabled && (hasStickers && on("stiker") ? "Kamu punya koleksi stiker sendiri (daftar 'Koleksi stiker') dan suka memakainya seperti member grup biasa. Saat obrolan santai, bercanda, menggoda, curhat ringan, bosan, senang, atau cukup dibalas ekspresi, UTAMAKAN membalas dengan stiker yang maknanya cocok lewat send_sticker: placement 'only' sebagai pengganti balasan (jawaban akhirmu harus kosong, tanpa teks maupun emoji), atau 'after_text' sebagai pelengkap teks yang memang berisi. Kira-kira satu dari tiga balasan santai pantas memakai stiker. Kalau pengguna hanya memintamu mengirim/memakai stiker, selalu pakai 'only'. Jangan pakai stiker untuk jawaban informatif atau topik serius (duka, konflik, kesehatan). Kalau diminta menghapus/membuang stiker dari koleksimu, pakai remove_sticker (all=true untuk semua); jangan bilang kamu tidak bisa." : ""),
+      !toolsDisabled && (canSaveStickers && on("stiker") ? "Kalau ada yang memintamu menyimpan stiker (me-reply stiker atau menunjuk pesan #), pakai save_sticker: lihat stikernya dulu, nilai keamanannya jujur, beri label dan mood yang pas. Kalau diminta menyimpan beberapa stiker, lihat SETIAP stiker (yang tidak terlampir ambil dengan get_chat_media) dan beri label dari gambarnya masing-masing; jangan menyalin label stiker lain. Untuk stiker animasi/GIF, gambar yang kamu lihat hanya satu frame: tentukan makna dan mood dari deskripsi gerakannya (tertulis 'gerakan: …' di riwayat atau hasil get_chat_media). Kalau diminta langsung memakainya, setelah tersimpan kirim dengan send_sticker. Jangan menyimpan stiker yang tidak diminta lewat tool ini." : ""),
+    ],
+  ].filter(Boolean).join(" ");
 }
 
 /**
@@ -136,7 +158,7 @@ async function runAgentLoop({
   const signal = handle?.signal;
   let tools = toolDefinitions(toolContext);
   const toolCounts = {};
-  const usage = { tokens: 0, cost: 0 };
+  const usage = { tokens: 0, cost: 0, prompt: 0, cached: 0 };
   const modelsUsed = new Set();
   let searches = 0;
   let toolCallsMade = 0;
@@ -183,9 +205,14 @@ async function runAgentLoop({
     }).replace(/\[\[(?!\s*lanjut\s*\]\])[^\]]{0,40}\]\]/gi, "").trim();
     // [[lanjut]] = obrolan santai dipecah jadi beberapa bubble (maks 3). Jawaban
     // tugas/daftar tetap satu bubble. `text` selalu versi gabungan untuk jalur lain.
-    const pieces = String(parsed.text || "").split(/\s*\[\[lanjut\]\]\s*/i).map((piece) => piece.trim()).filter(Boolean);
+    let pieces = String(parsed.text || "").split(/\s*\[\[lanjut\]\]\s*/i).map((piece) => piece.trim()).filter(Boolean);
+    // Tanpa penanda dari GLM: pecah otomatis seperti orang ngetik beruntun (humanize.chatBubbles).
+    if (pieces.length === 1 && !structured) pieces = chatBubbles(pieces[0]);
     parsed.text = pieces.join("\n");
-    const bubbles = pieces.length > 1 && !usedTools && !structured ? pieces.slice(0, 3) : null;
+    // Owner 26 Nov: pecahan juga boleh untuk jawaban bertool yang pendek; yang tetap
+    // satu bubble hanya keluaran terstruktur dan jawaban berbentuk daftar.
+    const listLike = pieces.some((piece) => /^\s*(?:[•*-]|\d+[.)])\s/m.test(piece));
+    const bubbles = pieces.length > 1 && !structured && !listLike ? pieces.slice(0, 3) : null;
     if (bubbles && pieces.length > 3) bubbles[2] = pieces.slice(2).join(" ");
     // Validasi 2 Okt (provider Together): GLM kadang MENULIS "stay_silent" sebagai teks
     // alih-alih memanggil tool, dan teks itu nyaris terkirim ke grup. Anggap diam.
@@ -203,8 +230,12 @@ async function runAgentLoop({
     // Reaction saja = pengakuan; teks yang cuma emoji di sampingnya redundan.
     if (reaction && isEmojiOnly(parsed.text)) parsed.text = "";
     // Tugas yang sudah memakai tools tidak boleh berakhir diam (kecuali balasannya stiker/reaction).
+    // Setelah polling/tombol terkirim, pesan itu sendiri sudah balasannya. Owner 28 Nov: "oke /
+    // versi tombol udah aku kirim di atas" tidak berguna. Buang catatan meta "(terkirim)", teks
+    // pendek (≤80 karakter), dan pengumuman yang menunjuk ke pesan itu; teks berisi tetap dikirim.
+    if (ctx.delivered && isDeliveryChatter(parsed.text)) parsed.text = "";
     const onlyReacted = reaction && Object.keys(toolCounts).every((name) => name === "react");
-    if (!parsed.text && usedTools && !stickers.length && !media.length && !onlyReacted && !ctx.allowEmpty && !dropOutput) parsed.text = "Maaf, aku belum nemu jawaban yang pas buat itu.";
+    if (!parsed.text && usedTools && !stickers.length && !media.length && !onlyReacted && !ctx.allowEmpty && !ctx.delivered && !dropOutput) parsed.text = "Maaf, aku belum nemu jawaban yang pas buat itu.";
     return {
       status,
       ...parsed,
@@ -219,7 +250,7 @@ async function runAgentLoop({
       groupRelays: dropOutput ? [] : [...(ctx.groupRelay?.queue || [])],
       bubbles: parsed.text ? bubbles : null,
       dmRelay: !dropOutput && ctx.dmRelay && (ctx.dmRelay.texts.length || ctx.dmRelay.moveResults || ctx.dmRelay.moveFiles?.size) ? ctx.dmRelay : null,
-      usage: { tokens: usage.tokens, cost: Number(usage.cost.toFixed(6)) },
+      usage: { tokens: usage.tokens, prompt: usage.prompt, cached: usage.cached, cost: Number(usage.cost.toFixed(6)) },
       models: [...modelsUsed],
       durationMs: now() - started,
       ...extra,
@@ -289,6 +320,8 @@ async function runAgentLoop({
         response = await ask();
       }
       usage.tokens += response.usage?.totalTokens || 0;
+      usage.prompt += response.usage?.promptTokens || 0;
+      usage.cached += response.usage?.cachedTokens || 0;
       usage.cost += Number(response.cost) || 0;
       if ((response.annotations || []).some((item) => item?.type === "url_citation")) searches += 1;
       if (handle?.aborted) {
@@ -338,4 +371,4 @@ async function runAgentLoop({
   }
 }
 
-module.exports = { DEFAULT_FAST_MODEL, agentInstructions, chatModelFor, loopConfig, runAgentLoop };
+module.exports = { DEFAULT_FAST_MODEL, agentInstructions, clockLine, chatModelFor, loopConfig, runAgentLoop };

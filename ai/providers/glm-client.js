@@ -1,5 +1,6 @@
 const { createOpenRouterClient, OpenRouterError } = require("./openrouter-client");
 const providerPicker = require("./provider-picker");
+const { chatProvider, nanogptConfig } = require("./llm-provider");
 
 function sanitizeVideoParts(messages, supportsVideoDataUrl = false) {
   if (supportsVideoDataUrl || !Array.isArray(messages)) return messages;
@@ -60,7 +61,12 @@ function createGlmClient(options = {}) {
   const defaultModel = options.model || process.env.CHAT_MODEL || "z-ai/glm-5.3-flash";
   const defaultReasoningEffort = options.reasoningEffort || process.env.GLM_REASONING_EFFORT || "low";
   const defaultSupportsVideo = options.supportsVideoDataUrl ?? (process.env.AI_PROVIDER_SUPPORTS_VIDEO === "true");
-  const openrouterClient = options.client || createOpenRouterClient(options);
+  // Klien suntikan (tes) selalu dipakai apa adanya. Selain itu, bila LLM utama lewat
+  // NanoGPT, key & base URL OpenRouter dari pemanggil diabaikan untuk klien ini.
+  const useNano = !options.client && chatProvider() === "nanogpt";
+  const openrouterClient = options.client || createOpenRouterClient(useNano
+    ? { ...options, ...nanogptConfig(), proxyUrl: process.env.NANOGPT_PROXY_URL || "" }
+    : options);
   const fetchProviderStats = async (model) => {
     const response = await openrouterClient.httpClient.get(`/api/v1/models/${model}/endpoints`, { timeout: 10_000 });
     return response.data?.data?.endpoints || [];
@@ -100,8 +106,11 @@ function createGlmClient(options = {}) {
       payload.max_tokens = maxTokens;
     }
 
-    if (Array.isArray(tools) && tools.length > 0) {
-      payload.tools = tools;
+    // Server tool OpenRouter (openrouter:web_search) tidak dikenal NanoGPT; di mode
+    // NanoGPT web search sudah jadi function tool biasa (lihat ai/agent/tools.js).
+    const sendTools = Array.isArray(tools) && useNano ? tools.filter((tool) => !String(tool?.type || "").startsWith("openrouter:")) : tools;
+    if (Array.isArray(sendTools) && sendTools.length > 0) {
+      payload.tools = sendTools;
       payload.tool_choice = toolChoice || "auto";
     }
 
@@ -109,7 +118,8 @@ function createGlmClient(options = {}) {
       payload.response_format = responseFormat;
     }
 
-    const provider = providerPreference(tier, { model, fetchEndpoints: fetchProviderStats });
+    // Urutan provider hanya bermakna di OpenRouter.
+    const provider = useNano ? null : providerPreference(tier, { model, fetchEndpoints: fetchProviderStats });
     if (provider) payload.provider = provider;
 
     const response = await openrouterClient.post("/api/v1/chat/completions", payload, signal ? { signal } : undefined);
@@ -168,6 +178,8 @@ function createGlmClient(options = {}) {
     const promptTokens = response.usage?.prompt_tokens || 0;
     const completionTokens = response.usage?.completion_tokens || 0;
     const totalTokens = response.usage?.total_tokens || (promptTokens + completionTokens);
+    // Token prompt yang dibaca dari cache provider (format OpenAI; Anthropic-style sebagai cadangan).
+    const cachedTokens = response.usage?.prompt_tokens_details?.cached_tokens || response.usage?.cache_read_input_tokens || 0;
 
     // Estimasi biaya (GLM 5.3 Flash: prompt $0.15/1M, completion $0.50/1M)
     const cost = Number.isFinite(response.usage?.cost)
@@ -177,7 +189,7 @@ function createGlmClient(options = {}) {
     return {
       id: response.id || null,
       model: response.model || model,
-      provider: response.provider || "OpenRouter",
+      provider: response.provider || (useNano ? "NanoGPT" : "OpenRouter"),
       latencyMs,
       finishReason: choice?.finish_reason || "stop",
       text,
@@ -189,6 +201,7 @@ function createGlmClient(options = {}) {
         promptTokens,
         completionTokens,
         totalTokens,
+        cachedTokens,
       },
       cost,
     };
@@ -196,6 +209,7 @@ function createGlmClient(options = {}) {
 
   return {
     chatCompletion,
+    provider: useNano ? "nanogpt" : "openrouter",
     client: openrouterClient,
     capabilities: {
       image: true,

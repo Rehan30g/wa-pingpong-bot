@@ -17,6 +17,17 @@ function setupSimulatorEnv() {
     }
   }
 
+  // Riwayat obrolan di disk (ai/memory/history-store.js): simulator tidak boleh membaca
+  // atau menimpa riwayat produksi.
+  if (!process.env.HISTORY_FILE || path.resolve(process.env.HISTORY_FILE) === path.resolve("./data/chat-history.json")) {
+    if (!tempDir) tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-sim-"));
+    process.env.HISTORY_FILE = path.join(tempDir, "sim-chat-history.json");
+  }
+  if (!process.env.POLLS_FILE || path.resolve(process.env.POLLS_FILE) === path.resolve("./data/polls.json")) {
+    if (!tempDir) tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-sim-"));
+    process.env.POLLS_FILE = path.join(tempDir, "sim-polls.json");
+  }
+
   const resolvedMemory = path.resolve(process.env.AI_MEMORY_FILE);
   const resolvedJobs = path.resolve(process.env.AGENT_JOBS_FILE);
   const allowProd = process.env.ALLOW_PRODUCTION_SIMULATION === "true";

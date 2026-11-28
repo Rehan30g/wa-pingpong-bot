@@ -25,7 +25,7 @@ function makeSock({ participants = [] } = {}) {
     sent,
     reads,
     sendMessage: async (jid, content) => {
-      sent.push({ jid, text: content.text });
+      sent.push({ jid, text: content.text, ...(content.react ? { react: content.react } : {}) });
       return { key: { id: "x" } };
     },
     readMessages: async (keys) => reads.push(...keys),
@@ -173,7 +173,8 @@ test("/allow oleh owner di grup mengaktifkan bot", async () => {
   bot.setSock(sock);
   await bot.handleMessage(msg({ from: OWNER, text: "/allow" }));
   assert.ok(bot.getData().allowedGroups.includes(GROUP));
-  assert.match(last(sock).text, /AKTIF/);
+  assert.equal(sock.sent.length, 1, "cukup reaction, tanpa pesan");
+  assert.equal(last(sock).react.text, "✅");
   assert.ok(JSON.parse(fs.readFileSync(process.env.BOT_DATA_FILE, "utf8")).allowedGroups.includes(GROUP));
 });
 
@@ -191,7 +192,8 @@ test("/deny oleh owner menonaktifkan grup", async () => {
   bot.setSock(sock);
   await bot.handleMessage(msg({ from: OWNER, text: "/deny" }));
   assert.ok(!bot.getData().allowedGroups.includes(GROUP));
-  assert.match(last(sock).text, /NONAKTIF/);
+  assert.equal(sock.sent.length, 1, "cukup reaction, tanpa pesan");
+  assert.equal(last(sock).react.text, "🔴");
 });
 
 test("ping tanpa game dibalas pong", async () => {
@@ -202,15 +204,14 @@ test("ping tanpa game dibalas pong", async () => {
   assert.match(last(sock).text, /pong/);
 });
 
-test("/start memulai game, pong memukul, rally bertambah", async () => {
+test("pong memukul, rally bertambah", async () => {
   const origRandom = Math.random;
   Math.random = () => 0.01; // selalu sukses
   try {
     reset(OWNER, [GROUP]);
     const sock = makeSock();
     bot.setSock(sock);
-    await bot.handleMessage(msg({ from: OWNER, text: "/start" }));
-    assert.match(last(sock).text, /DIMULAI/);
+    bot.games.set(GROUP, { ball: 0, rally: 0, active: true, scores: {} });
     await bot.handleMessage(msg({ text: "pong", pushName: "Andi" }));
     assert.match(last(sock).text, /rally ke-1 oleh Andi/);
     await bot.handleMessage(msg({ text: "pong", pushName: "Andi" }));
@@ -221,13 +222,15 @@ test("/start memulai game, pong memukul, rally bertambah", async () => {
   }
 });
 
-test("/start saat game berjalan -> peringatan", async () => {
+test("/start di grup cukup reaction ✅, tanpa pesan dan tanpa memulai game", async () => {
   reset(OWNER, [GROUP]);
-  bot.games.set(GROUP, { ball: 0, rally: 1, scores: {} });
   const sock = makeSock();
   bot.setSock(sock);
-  await bot.handleMessage(msg({ text: "/start" }));
-  assert.match(last(sock).text, /masih berjalan/);
+  const message = msg({ text: "/start" });
+  await bot.handleMessage(message);
+  assert.equal(sock.sent.length, 1);
+  assert.deepEqual(last(sock).react, { text: "✅", key: message.key });
+  assert.equal(bot.games.has(GROUP), false);
 });
 
 test("rally > 2 dengan random < 0.25 -> bola lewat, skor bertambah", async () => {
@@ -595,7 +598,7 @@ test("pesan biasa mode LID memakai nomor jid sebagai identitas", async () => {
     });
     bot.setSock(sock);
 
-    await bot.handleMessage(msg({ from: OWNER, text: "/start" }));
+    bot.games.set(GROUP, { ball: 0, rally: 0, active: true, scores: {} });
     for (let i = 0; i < 3; i++) {
       await bot.handleMessage(msg({ text: "pong", participant: `${lid}@lid` }));
     }
@@ -702,4 +705,47 @@ test("DM keluar ke nomor@s.whatsapp.net diarahkan ke alamat chat yang dipakai or
   assert.equal(bot.routeDmJid(`${phone}@s.whatsapp.net`), `${phone}@s.whatsapp.net`, "kembali ke nomor bila dia chat lewat nomor");
   bot.rememberDmRoute(phone, "bukan-jid");
   assert.equal(bot.routeDmJid(`${phone}@s.whatsapp.net`), `${phone}@s.whatsapp.net`);
+});
+
+test("polling masuk: dicatat dengan kuncinya dan jadi teks riwayat; suara direkap dan masuk obrolan sebagai kejadian", async () => {
+  const crypto = require("node:crypto");
+  const polls = require("../ai/polls");
+  const oldDebounce = process.env.AI_DEBOUNCE_MS;
+  process.env.AI_DEBOUNCE_MS = "0";
+  try {
+    reset(OWNER, [GROUP]);
+    bot.groupAgent.resetHistories();
+    polls.reset();
+    const sock = makeSock();
+    const secret = crypto.randomBytes(32);
+    const creator = `${PLAYER}@s.whatsapp.net`;
+    await bot.dispatchInboundMessage({
+      key: { remoteJid: GROUP, fromMe: false, id: "POLL1", participant: creator },
+      pushName: "Aldo",
+      message: { messageContextInfo: { messageSecret: secret }, pollCreationMessageV3: { name: "Futsal kapan?", options: [{ optionName: "Sabtu" }, { optionName: "Minggu" }], selectableOptionsCount: 1 } },
+    }, { sock });
+    const poll = polls.get("POLL1");
+    assert.equal(poll.name, "Futsal kapan?");
+    assert.ok(bot.groupAgent.getHistory(GROUP).some((entry) => entry.text.startsWith('[polling: "Futsal kapan?"')));
+    const voter = "628333333333@s.whatsapp.net";
+    const vote = polls.encryptVote(secret, { pollId: "POLL1", creatorJid: creator, voterJid: voter, optionNames: ["Minggu"] });
+    const before = sock.sent.length;
+    const result = await bot.dispatchInboundMessage({
+      key: { remoteJid: GROUP, fromMe: false, id: "V1", participant: voter },
+      pushName: "Mira",
+      message: { pollUpdateMessage: { pollCreationMessageKey: { remoteJid: GROUP, id: "POLL1", participant: creator }, vote, senderTimestampMs: Date.now() } },
+    }, { sock });
+    assert.notEqual(result?.action, "replied");
+    assert.equal(sock.sent.length, before, "tanpa model, suara tidak dibalas apa pun");
+    // Belum tercatat selama orang itu mungkin masih mengklik; tercatat begitu tenang.
+    assert.ok(!bot.groupAgent.getHistory(GROUP).some((entry) => entry.text.startsWith("[memilih")));
+    polls.settleAll();
+    // Suara masuk obrolan sebagai kejadian, atas nama pemilih, lengkap dengan hasil sementara.
+    const voteEntry = bot.groupAgent.getHistory(GROUP).find((entry) => entry.text.startsWith('[memilih "Minggu" di polling "Futsal kapan?"'));
+    assert.ok(voteEntry, "suara tercatat di riwayat");
+    assert.match(voteEntry.text, /hasil sementara: Sabtu 0, Minggu 1/);
+    assert.deepEqual(polls.summary(polls.get("POLL1")).results.find((row) => row.option === "Minggu").voters, ["Mira"]);
+  } finally {
+    if (oldDebounce === undefined) delete process.env.AI_DEBOUNCE_MS; else process.env.AI_DEBOUNCE_MS = oldDebounce;
+  }
 });

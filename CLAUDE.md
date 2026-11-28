@@ -8,7 +8,7 @@ Panduan teknis lengkap proyek ada di AGENTS.md (dimuat otomatis di bawah). File 
 
 - **Bahasa**: komentar kode, pesan log, dan teks ke pengguna WhatsApp dalam bahasa Indonesia santai-sopan; ikuti gaya sekitar (komentar menjelaskan *kenapa*, bukan *apa*).
 - **Lingkungan**: pengembangan & demo jalan di laptop Windows (`npm start`, Git Bash/PowerShell); deploy ke VPS hanya saat owner memutuskan. Jam = WIT (UTC+9).
-- **Bot yang sedang jalan** menyimpan riwayat obrolan aktif hanya di RAM — restart menghapusnya. Jangan menjalankan `npm start` kedua bila bot sudah jalan dengan sesi `auth/` yang sama (sesi WA saling tendang).
+- **Bot yang sedang jalan** memakai riwayat obrolan aktif dari RAM, dan sejak 27 Nov juga menyimpannya ke `data/chat-history.json` (dimuat lagi saat start). Yang hilang saat restart: data URL gambar/video & audio mentah di riwayat, tugas latar, timer pesan menggantung, dan penjaga jadwal dalam memori. Jangan menjalankan `npm start` kedua bila bot sudah jalan dengan sesi `auth/` yang sama (sesi WA saling tendang).
 - **Feature first**: setiap milestone ditutup dengan fitur yang aktif dan terasa di WhatsApp, bukan infrastruktur yang dimatikan. Status milestone ada di `Plan.md`.
 
 ## Sebelum menyatakan selesai

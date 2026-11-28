@@ -8,13 +8,15 @@ const { createGlmClient } = require("./providers/glm-client");
 const activeLoops = require("./agent/active-loops");
 const { PERSONA, humorBrake } = require("./agent/persona");
 const mentions = require("./agent/mentions");
-const { agentInstructions, loopConfig, runAgentLoop } = require("./agent/loop");
+const { agentInstructions, clockLine, loopConfig, runAgentLoop } = require("./agent/loop");
 const usageTracker = require("./agent/usage");
 const { REACTION_MOODS, getStickerLibrary, stickerConfig } = require("./stickers/library");
 const featureSettings = require("./features");
 const schedules = require("./agent/schedules");
+const planner = require("./agent/planner");
 const notebook = require("./memory/notebook");
 const proactive = require("./agent/proactive");
+const dangling = require("./agent/dangling");
 const decency = require("./agent/decency");
 const effort = require("./agent/effort");
 const identity = require("./agent/identity");
@@ -207,12 +209,92 @@ function makeStickerSaver({ chatId, historyKey = chatId, isDm = false, requester
   };
 }
 
+// Polling (ai/polls.js) untuk tool create_poll / poll_results / vote_poll.
+// chatId = JID WA, historyKey = kunci riwayat (beda untuk DM).
+const POLL_CREATE_LIMIT = 3;
+const pollCreations = new Map();
+function makePollControl({ chatId, historyKey }) {
+  const polls = require("./polls");
+  const pollFor = (entryId) => {
+    if (Number.isInteger(entryId)) {
+      const entry = getHistory(historyKey).find((item) => item.entry_id === entryId);
+      if (!entry) return { error: `pesan #${entryId} tidak ada di riwayat` };
+      const poll = polls.get(entry.message_ref?.key?.id || entry.message_key?.id);
+      return poll && (poll.scope || poll.chat) === chatId ? { poll } : { error: `pesan #${entryId} bukan polling yang tercatat` };
+    }
+    const poll = polls.latestInChat(chatId);
+    return poll ? { poll } : { error: "belum ada polling yang tercatat di chat ini" };
+  };
+  const nameOf = (id) => memoryStore.getPerson?.(id)?.name || null;
+  return {
+    hasPolls: () => Boolean(polls.latestInChat(chatId)),
+    async create({ question, options, multiple = false }) {
+      const now = Date.now();
+      const recent = (pollCreations.get(chatId) || []).filter((at) => now - at < 60 * 60_000);
+      if (recent.length >= POLL_CREATE_LIMIT) return { error: `sudah ${POLL_CREATE_LIMIT} polling dalam sejam terakhir di chat ini` };
+      const result = await polls.create(chatId, { question, options, multiple });
+      if (result.error) return result;
+      pollCreations.set(chatId, [...recent, now]);
+      const text = polls.pollText(result.poll || { name: question, options, selectable: multiple ? 0 : 1 });
+      const item = remember(historyKey, { sender: config().botName, senderId: "BOT", text, isBot: true, messageKey: result.sent?.key, messageRef: result.sent });
+      require("./observability/activity").record("poll", { chat: chatId, action: "create" });
+      return { ok: true, sent: true, entry_id: item?.entry_id ?? null, note: "polling sudah terkirim; jangan tulis ulang pilihannya" };
+    },
+    async results({ entry_id: entryId } = {}) {
+      const found = pollFor(entryId);
+      return found.error ? found : polls.summary(found.poll, { resolveName: nameOf });
+    },
+    async vote({ entry_id: entryId, options = [] }) {
+      const found = pollFor(entryId);
+      if (found.error) return found;
+      const result = await polls.vote(found.poll, options);
+      if (!result.error) require("./observability/activity").record("poll", { chat: chatId, action: result.voted.length ? "vote" : "unvote" });
+      return result.error ? result : { ok: true, voted: result.voted, question: found.poll.name };
+    },
+  };
+}
+
+// Pesan bertombol (eksperimental): kuota kecil per chat supaya tidak jadi kebiasaan.
+const BUTTON_LIMIT_PER_HOUR = 5;
+const buttonSends = new Map();
+function makeButtonControl({ chatId, historyKey }) {
+  const buttons = require("./buttons");
+  return {
+    async send(args) {
+      const now = Date.now();
+      const recent = (buttonSends.get(chatId) || []).filter((at) => now - at < 60 * 60_000);
+      if (recent.length >= BUTTON_LIMIT_PER_HOUR) return { error: `sudah ${BUTTON_LIMIT_PER_HOUR} pesan bertombol dalam sejam terakhir; tulis teks biasa` };
+      const result = await buttons.send(chatId, args);
+      if (result.error) return result;
+      buttonSends.set(chatId, [...recent, now]);
+      const item = remember(historyKey, { sender: config().botName, senderId: "BOT", text: result.text, isBot: true, messageKey: result.sent?.key, messageRef: result.sent });
+      require("./observability/activity").record("buttons", { chat: chatId, fallback: Boolean(result.fallback) });
+      return {
+        ok: true,
+        sent: true,
+        entry_id: item?.entry_id ?? null,
+        ...(result.fallback ? { fallback: "tombol gagal, terkirim sebagai teks bernomor" } : {}),
+        note: "pesan sudah terkirim; jawaban akhir kosong (tanpa \"tinggal ketuk\"/\"tombolnya di atas\")",
+      };
+    },
+  };
+}
+
+// Kirim teks ke chat dengan "@Nama" diubah jadi tag WA sungguhan bila chatnya grup.
+// Dipakai jalur di luar balasan langsung (jadwal, tugas latar) yang dulu mengirim
+// "@Rehannn" sebagai teks biasa sehingga orangnya tidak ternotifikasi (28 Nov).
+async function sendTagged(sock, chatId, text, options) {
+  if (!String(chatId).endsWith("@g.us")) return sock.sendMessage(chatId, { text }, options);
+  const tagged = await mentions.applyMentions(chatId, text, { history: getHistory(chatId) });
+  return sock.sendMessage(chatId, tagged.mentions.length ? { text: tagged.text, mentions: tagged.mentions } : { text: tagged.text }, options);
+}
+
 async function runScheduledTask({ sock, chatId, isDm = false, prompt }) {
   const historyKey = isDm ? `dm:${memoryStore.normalizePhone(chatId)}` : chatId;
   const latestMessage = { sender: "Jadwal", sender_id: "SCHEDULER", text: `Tugas terjadwal yang diminta sebelumnya: ${prompt}. Kerjakan sekarang dan kirim hasilnya ke chat ini, tanpa menyebut bahwa ini tugas terjadwal secara kaku.` };
   const generated = await generateReply({ groupId: historyKey, chatId, isDm, latestMessage, quotedText: "", media: null, historySnapshot: getHistory(historyKey), memorySnapshot: getGroupMemory(historyKey) });
   if (generated.text) {
-    const sent = await sock.sendMessage(chatId, { text: generated.text });
+    const sent = await sendTagged(sock, chatId, generated.text);
     remember(historyKey, { sender: config().botName, senderId: "BOT", text: generated.text, isBot: true, messageKey: sent?.key, messageRef: sent });
   }
   const mediaSent = await sendOutboxMedia(sock, chatId, generated.media, { historyKey });
@@ -222,6 +304,66 @@ async function runScheduledTask({ sock, chatId, isDm = false, prompt }) {
 
 // Scheduler menjalankan tugas terjadwal lewat fungsi ini (tanpa dependensi melingkar).
 require("./scheduler").setChatTaskRunner(runScheduledTask);
+// Pre-flight jadwal: riwayat sejak jadwal dibuat (atau beberapa terakhir), memori chat,
+// dan apakah ada tugas yang sedang jalan di chat itu (jangan menyela).
+require("./scheduler").setPreflightContext(({ chatId, isDm, since }) => {
+  const historyKey = isDm ? `dm:${memoryStore.normalizePhone(chatId)}` : chatId;
+  const history = getHistory(historyKey);
+  const recent = history.filter((item) => !Number.isFinite(since) || item.at >= since - 15 * 60_000);
+  const lines = (recent.length >= 4 ? recent : history.slice(-6)).slice(-30).map((item) => historyLine(item).slice(0, 220));
+  const memory = isDm ? memoryStore.getDmMemory(memoryStore.normalizePhone(chatId)).glm : getGroupMemory(historyKey).glm;
+  return { lines, memory, busy: Boolean(activeLoops.get(historyKey) || activeLoops.get(sideKey(historyKey))) };
+});
+
+// Pesan menggantung (ai/agent/dangling.js): keadaan grup saat batas tunggu tercapai.
+dangling.setContextProvider((chatId) => ({
+  botName: config().botName,
+  memory: getGroupMemory(chatId).glm,
+  busy: Boolean(activeLoops.get(chatId) || activeLoops.get(sideKey(chatId)) || pendingGroups.get(chatId)),
+  lewd: decency.lewdContext(getHistory(chatId)).active,
+  muted: proactive.isMuted(chatId),
+  featureOn: featureSettings.isEnabled(chatId, "sosial"),
+}));
+
+// Mode live: GLM menulis tanggapan dengan persona Grad (draf perencana hanya arah),
+// lalu dikirim mengutip pesan terakhir rentetan itu.
+async function deliverDangling({ chatId, candidate, verdict }) {
+  const sock = latestSock;
+  if (!sock || activeLoops.get(chatId) || activeLoops.get(sideKey(chatId))) return { sent: false };
+  const cfg = config();
+  const last = candidate.lines.at(-1);
+  const latestMessage = { sender: candidate.sender, sender_id: candidate.senderId, text: candidate.lines.map((line) => line.text).join("\n").slice(0, 1_200) };
+  const handle = activeLoops.begin(chatId);
+  handle.requesterId = candidate.senderId;
+  handle.requesterName = candidate.sender;
+  handle.request = "menanggapi pesan yang menggantung";
+  try {
+    await setTyping(sock, chatId, "composing");
+    const typingSince = Date.now();
+    const generated = await generateReply({
+      groupId: chatId,
+      latestMessage,
+      quotedText: "",
+      media: null,
+      historySnapshot: getHistory(chatId),
+      memorySnapshot: getGroupMemory(chatId),
+      handle,
+      proactiveMode: "dangling",
+      sock,
+      extraNote: verdict.draf ? `Arah tanggapan dari catatanmu (tulis ulang dengan gayamu sendiri, jangan menyalin): ${verdict.draf}` : "",
+    });
+    if (generated.status === "aborted" || generated.silenced || !generated.text) return { sent: false };
+    const quoted = last?.messageRef?.key ? last.messageRef : null;
+    await humanize.sleep(humanize.remainingDelayMs(generated.text, { min: 800, max: 2_500 }, typingSince));
+    const sent = await sock.sendMessage(chatId, { text: generated.text }, quoted ? { quoted } : undefined);
+    remember(chatId, { sender: cfg.botName, senderId: "BOT", text: generated.text, isBot: true, messageKey: sent?.key, messageRef: sent });
+    return { sent: true, text: generated.text };
+  } finally {
+    activeLoops.end(handle);
+    if (!activeLoops.get(chatId) && !activeLoops.get(sideKey(chatId))) await setTyping(sock, chatId, "paused");
+  }
+}
+dangling.setDeliver(deliverDangling);
 
 // Hasil run_python / media_edit (folder out/) dikirim ke chat setelah teks,
 // sesuai jenisnya: gambar, video, GIF (mp4 gifPlayback), audio, atau stiker.
@@ -416,7 +558,7 @@ async function runBackgroundTask(task, fallbackSock) {
   if (task.controller.signal.aborted || generated.status === "aborted") return generated;
   const sock = deliverSock();
   if (generated.text) {
-    const sent = await sock.sendMessage(task.chatId, { text: generated.text }, task.requestRef ? { quoted: task.requestRef } : undefined);
+    const sent = await sendTagged(sock, task.chatId, generated.text, task.requestRef ? { quoted: task.requestRef } : undefined);
     remember(task.historyKey, { sender: config().botName, senderId: "BOT", text: generated.text, isBot: true, messageKey: sent?.key, messageRef: sent });
   }
   const routed = splitRelayMedia(generated);
@@ -533,6 +675,15 @@ const evaluationChains = new Map();
 const contextEpochs = new Map();
 const compactingGroups = new Set();
 let entrySequence = 0;
+// Riwayat aktif juga ditulis ke disk (data/chat-history.json) dan dimuat lagi saat start,
+// supaya restart tidak membuat Grad lupa obrolan barusan.
+const historyStore = require("./memory/history-store");
+const typing = require("./typing");
+{
+  const restored = historyStore.attach(() => ({ histories, sequence: entrySequence }));
+  for (const [key, list] of restored.histories) histories.set(key, list);
+  entrySequence = Math.max(entrySequence, restored.sequence);
+}
 
 function envNumber(name, fallback) {
   const value = Number(process.env[name]);
@@ -552,7 +703,10 @@ function config() {
     botName: process.env.BOT_NAME || "Aira",
     botRole: process.env.BOT_ROLE || "asisten grup yang ramah dan membantu",
     historyLimit,
-    debounceMs: Math.max(0, envNumber("AI_DEBOUNCE_MS", 1_200)),
+    // Jeda sebelum menilai pesan (28 Nov, owner: "tunggu beberapa detik lebih lama agar cegah
+    // spam"): orang yang mengetik beruntun dibalas sekali. Batas atas supaya grup ramai tetap dibalas.
+    debounceMs: Math.max(0, envNumber("AI_DEBOUNCE_MS", 2_500)),
+    debounceMaxMs: Math.max(0, envNumber("AI_DEBOUNCE_MAX_MS", 12_000)),
     compactTrigger,
     compactRetain,
     historyMediaLimit: Math.max(1, Math.min(historyLimit, envNumber("AI_HISTORY_MEDIA_LIMIT", 4))),
@@ -664,6 +818,9 @@ function remember(groupId, entry) {
   history.push(saved);
   histories.set(groupId, history);
   trimHistory(groupId);
+  historyStore.scheduleSave();
+  // Grad bicara di grup → pesan yang menunggu tanggapan dianggap sudah ditemani.
+  if (saved.is_bot) dangling.note(groupId, { at: saved.at, sender: saved.sender, senderId: "BOT", text: saved.text, isBot: true });
   // Kunci DM ("dm:<nomor>") punya alur compact sendiri di direct-agent.
   if (!String(groupId).startsWith("dm:")) scheduleCompaction(groupId);
   return saved;
@@ -677,6 +834,7 @@ function dropHistoryEntries(groupId, entryIds) {
   const ids = new Set(entryIds);
   const current = histories.get(groupId) || [];
   histories.set(groupId, current.filter((item) => !ids.has(item.entry_id)));
+  historyStore.scheduleSave();
 }
 
 function resetHistories() {
@@ -690,20 +848,26 @@ function resetHistories() {
     contextEpochs.set(groupId, (contextEpochs.get(groupId) || 0) + 1);
   }
   histories.clear();
+  historyStore.scheduleSave();
   for (const pending of pendingGroups.values()) {
     clearTimeout(pending.timer);
+    pending.cancelHold?.();
     pending.resolve({ action: "superseded" });
   }
   pendingGroups.clear();
+  dangling.reset();
 }
 
 function clearConversation(groupId) {
   histories.delete(groupId);
+  historyStore.scheduleSave();
+  dangling.clearChat(groupId);
   for (const key of [groupId, sideKey(groupId)]) {
     activeLoops.get(key)?.abort();
     const pending = pendingGroups.get(key);
     if (pending) {
       clearTimeout(pending.timer);
+      pending.cancelHold?.();
       pending.resolve({ action: "superseded" });
       pendingGroups.delete(key);
     }
@@ -891,6 +1055,7 @@ async function compactGroupMemory(groupId, { glmClient = null } = {}) {
 
   const current = histories.get(groupId) || [];
   histories.set(groupId, current.filter((item) => !snapshotIds.has(item.entry_id)));
+  historyStore.scheduleSave();
   return true;
 }
 
@@ -1081,6 +1246,7 @@ function mediaContentPart(media) {
 const PROACTIVE_HINTS = {
   help: "PENTING: kamu TIDAK dipanggil. Kamu masuk sendiri karena ada bantuan nyata yang bisa kamu berikan. Bantu sesingkat mungkin dan langsung ke inti, seperti member yang kebetulan tahu. Kalau ternyata sudah terjawab, tidak jelas, atau kamu tidak yakin, balas KOSONG (tanpa teks sama sekali).",
   decency: decency.NUDGE_HINT,
+  dangling: "PENTING: kamu TIDAK dipanggil. Pesan terbaru di bawah adalah pesan yang minta pendapat/saran/bertanya ke grup dan belum ditanggapi siapa pun. Tanggapi seperti teman yang baru buka chat: 1–3 kalimat, langsung ke inti, satu sudut pandang atau saran yang jelas, boleh satu pertanyaan balik yang spesifik. Jangan menyapa, jangan memuji basa-basi, jangan bilang belum ada yang membalas atau kamu memperhatikan, jangan men-tag. Kalau ternyata sudah terjawab, tidak pas, atau kamu tidak punya isi nyata, balas KOSONG.",
   social: "PENTING: kamu TIDAK dipanggil; grup lagi rame dan santai. Nimbrung seperti member jenaka: satu stiker yang maknanya pas (send_sticker placement 'only'), satu celetukan super pendek, atau roasting ringan yang nyambung dengan obrolan barusan. Jangan menjelaskan, jangan bertanya balik, jangan menawarkan bantuan, jangan memperkenalkan diri. Kalau tidak ada yang benar-benar lucu atau pas, balas KOSONG.",
 };
 
@@ -1116,6 +1282,7 @@ function buildChatMessages({
   proactiveMode = null,
   canReact = false,
   busyWith = null,
+  extraNote = "",
 }) {
   const cfg = config();
   const conversation = historySnapshot.map(historyLine).join("\n");
@@ -1156,10 +1323,12 @@ function buildChatMessages({
     hasStickers ? `Koleksi stiker yang boleh kamu pakai di chat ini (id — makna [mood] · kapan · frekuensi):\n${stickerIndex}` : "",
     rememberedFacts.length ? `Hal yang kamu ingat di chat ini (pakai bila relevan):\n${rememberedFacts.join("\n")}` : "",
     PROACTIVE_HINTS[proactiveMode] || "",
+    extraNote,
     proactiveMode !== "decency" ? decency.promptNote(decency.lewdContext(historySnapshot)) : "",
     humorBrake(historySnapshot),
     proactiveMode ? "" : sharedDmFactsFor(historySnapshot),
     busyWith ? `Catatan: kamu (Grad yang sama) sedang mengerjakan tugas lain di chat ini untuk ${busyWith.requester}: «${busyWith.request}». Tugas itu tetap jalan dan hasilnya dikirim sendiri nanti. Tanggapi pesan terbaru ini seperti biasa, jangan membahas atau mengulang hasil tugas itu. Kalau pengirimnya minta tugas itu dihentikan/diubah, bilang santai itu tugas ${busyWith.requester} (cuma dia, owner, atau admin yang bisa); kalau ditanya lagi ngapain, boleh cerita singkat.` : "",
+    clockLine(),
   ].filter(Boolean).join("\n");
 
   return [
@@ -1228,13 +1397,27 @@ function createChatGlm() {
   });
 }
 
+// Jadwal dari obrolan menyimpan asal-usulnya (siapa, pesan, konteks) supaya saat jatuh
+// tempo perencana bisa melihat situasi, karena riwayat RAM sudah terpotong/terkompak.
+// Permintaan dari pesan manusia diperiksa perencana dulu (tanya bila ambigu); jadwal
+// yang dibuat tugas terjadwal sendiri tidak.
+function scheduleControl({ chatId, isDm, latestMessage, snapshot }) {
+  const fromHuman = latestMessage.sender_id && latestMessage.sender_id !== "SCHEDULER";
+  const contextLines = snapshot.slice(-12).map((item) => historyLine(item).slice(0, 220));
+  const origin = fromHuman ? { by: latestMessage.sender, byId: latestMessage.sender_id, text: latestMessage.text, at: Date.now(), context: contextLines.slice(-8) } : null;
+  const review = fromHuman && planner.config().enabled
+    ? ({ proposal }) => planner.reviewScheduleRequest({ proposal, request: { by: latestMessage.sender, text: latestMessage.text }, contextLines })
+    : null;
+  return schedules.forChat({ chatId, isDm, createdBy: latestMessage.sender_id, origin, review });
+}
+
 /**
  * Engage = agent loop (Plan v2 §3). Obrolan biasa berakhir di langkah pertama
  * tanpa tool; tugas memanggil tools berulang sampai selesai.
  * sendProgress dipakai untuk pesan "bentar ya" ke chat asal.
  */
 // groupId = kunci riwayat/memori; chatId = JID tujuan kirim (beda untuk DM: "dm:<no>" vs "<no>@s.whatsapp.net").
-async function generateReply({ groupId, chatId = groupId, isDm = false, latestMessage, quotedText, media, historySnapshot, memorySnapshot, handle = null, sendProgress = null, proactiveMode = null, background = false, loopOverrides = null, requestRef = null, sock = null, busyWith = null, firstStepTier = "fast" }) {
+async function generateReply({ groupId, chatId = groupId, isDm = false, latestMessage, quotedText, media, historySnapshot, memorySnapshot, handle = null, sendProgress = null, proactiveMode = null, background = false, loopOverrides = null, requestRef = null, sock = null, busyWith = null, firstStepTier = "fast", extraNote = "" }) {
   const cfg = config();
   const toolsDisabled = usageTracker.dailyBudgetLeft() <= 0;
   const snapshot = historySnapshot || getHistory(groupId);
@@ -1242,7 +1425,9 @@ async function generateReply({ groupId, chatId = groupId, isDm = false, latestMe
   // Nimbrung sosial hanya boleh berupa teks singkat atau stiker: tanpa web, jadwal, atau memori.
   // Teguran obrolan mesum: hanya teks atau stay_silent, tanpa tool lain.
   const features = proactiveMode === "decency" ? new Set()
-    : proactiveMode === "social" ? new Set([...enabledFeatures].filter((name) => name === "stiker")) : new Set(enabledFeatures);
+    : proactiveMode === "social" ? new Set([...enabledFeatures].filter((name) => name === "stiker"))
+      // Menjawab pesan menggantung: boleh cek fakta di web, tanpa jadwal/memori/tugas lain.
+      : proactiveMode === "dangling" ? new Set([...enabledFeatures].filter((name) => name === "web")) : new Set(enabledFeatures);
   // Obrolan lagi mesum: stiker koleksi tidak ditawarkan (stiker tawa = ikut menikmati).
   const lewdChat = decency.lewdContext(snapshot).active;
   // Sandbox belum disiapkan (npm run python:setup) = python tidak bisa dipakai; skill-nya ikut tersembunyi.
@@ -1256,10 +1441,10 @@ async function generateReply({ groupId, chatId = groupId, isDm = false, latestMe
     groupMemory: () => (isDm ? memoryStore.getDmMemory(memoryStore.normalizePhone(chatId)).glm : getGroupMemory(groupId).glm),
   }) : null;
   // Reaction hanya ke pesan pemicu; tugas latar, jadwal, dan mode bantuan tidak bereaksi.
-  const reaction = requestRef?.key && !background && proactiveMode !== "help" && proactiveMode !== "decency" && latestMessage.sender_id !== "SCHEDULER" ? { emoji: null } : null;
+  const reaction = requestRef?.key && !background && proactiveMode !== "help" && proactiveMode !== "decency" && proactiveMode !== "dangling" && latestMessage.sender_id !== "SCHEDULER" ? { emoji: null } : null;
   const result = await runAgentLoop({
     config: loopOverrides ? { ...loopConfig(), ...loopOverrides } : loopConfig(),
-    messages: buildChatMessages({ groupId, latestMessage, quotedText, media, historySnapshot: snapshot, memorySnapshot, toolsDisabled, stickerIndex: stickers?.index || "", features, rememberedFacts: notes?.promptFacts() || [], proactiveMode, canReact: Boolean(reaction), busyWith }),
+    messages: buildChatMessages({ groupId, latestMessage, quotedText, media, historySnapshot: snapshot, memorySnapshot, toolsDisabled, stickerIndex: stickers?.index || "", features, rememberedFacts: notes?.promptFacts() || [], proactiveMode, canReact: Boolean(reaction), busyWith, extraNote }),
     glm: createChatGlm(),
     model: cfg.chatModel,
     handle,
@@ -1276,7 +1461,7 @@ async function generateReply({ groupId, chatId = groupId, isDm = false, latestMe
       stickers,
       features,
       hasStickerMessages: Boolean(stickers) && historyHasStickers(snapshot),
-      schedules: features.has("reminder") ? schedules.forChat({ chatId, isDm, createdBy: latestMessage.sender_id }) : null,
+      schedules: features.has("reminder") ? scheduleControl({ chatId, isDm, latestMessage, snapshot }) : null,
       notebook: notes,
       compactMemory: () => getGroupMemory(groupId).glm,
       allowEmpty: Boolean(proactiveMode),
@@ -1285,6 +1470,9 @@ async function generateReply({ groupId, chatId = groupId, isDm = false, latestMe
       skills: features.has("skill") ? skillLibrary.forFeatures(features) : null,
       documents: features.has("dokumen") ? makeDocumentReader({ chatId, historyKey: groupId }) : null,
       outbox: { media: [] },
+      // Nimbrung/menggantung/teguran tidak membuat polling atau ikut memilih.
+      polls: features.has("polling") && !proactiveMode ? makePollControl({ chatId, historyKey: groupId }) : null,
+      buttons: features.has("tombol") && !proactiveMode ? makeButtonControl({ chatId, historyKey: groupId }) : null,
       mediaEditor: features.has("edit_media") ? makeMediaEditor({ chatId, historyKey: groupId }) : null,
       watchVideo: features.has("media") ? makeVideoWatcher({ historyKey: groupId }) : null,
       hasVideo: historyHasVideo(snapshot),
@@ -1327,8 +1515,12 @@ const REACTIONS = {
   react_surprised: "😮",
 };
 
+// Satu read receipt per pesan (dikirim saat jeda tunggu habis, lalu dipanggil lagi setelah keputusan).
+const readSent = new WeakSet();
 async function markRead(sock, message) {
   if (typeof sock.readMessages !== "function" || !message?.key) return;
+  if (readSent.has(message)) return;
+  readSent.add(message);
   try {
     await sock.readMessages([message.key]);
   } catch (error) {
@@ -1366,6 +1558,7 @@ async function evaluateGroupMessage(
   };
 
   let decision;
+  const decideStart = Date.now();
   try {
     decision = await decideAction({
       groupId,
@@ -1388,6 +1581,12 @@ async function evaluateGroupMessage(
   // Jev sudah menghasilkan keputusan: pesan dianggap terbaca,
   // termasuk ketika keputusannya ignore/ditolak.
   await markRead(sock, message);
+  // Owner 28 Nov: "keterima → kebaca masih lama". Catat dari mana jedanya (tanpa isi pesan).
+  if (entry?.at) {
+    const total = Date.now() - entry.at;
+    const decideMs = Date.now() - decideStart;
+    console.log(`[BACA] chat=…${String(groupId).split("@")[0].slice(-3)} pesan→keputusan=${total}ms tunggu+antre=${total - decideMs}ms keputusan=${decideMs}ms aksi=${decision.action}`);
+  }
 
   // Pesan terakhir di riwayat adalah pesan yang sedang dievaluasi;
   // entri sebelumnya menunjukkan apakah pengguna sedang berdialog dengan bot.
@@ -1453,6 +1652,15 @@ async function evaluateGroupMessage(
   const directReaction = (directlyAddressed || inBotDialogue) && decision.confidence >= cfg.directReactConfidence;
   const reactionQualifies = !lewd.active && Boolean(emoji && (decision.confidence >= cfg.reactConfidence || directReaction));
 
+  // Pesan menggantung (owner 27 Nov): orang minta pendapat/bertanya ke grup tanpa memanggil
+  // Grad → jangan langsung menyahut (dulu Decider sering memilih reply di tengah rentetan,
+  // sebelum teman sempat membalas). Mode live: ditunda ke ai/agent/dangling.js, yang
+  // menanggapi setelah batas tunggu sesuai suhu grup bila tetap tidak ada yang membalas.
+  if (shouldReply && !directlyAddressed && !inBotDialogue && dangling.danglingConfig().mode === "live" && dangling.hasCandidate(groupId, senderId)) {
+    require("./observability/activity").record("dangling", { chat: groupId, outcome: "ditunda", mode: "live" });
+    return { action: "deferred", decision };
+  }
+
   // M5: tidak dipanggil dan tidak ada reaction yang pas → pertimbangkan masuk
   // sendiri bila Jev melihat peluang (bantuan nyata atau momen sosial).
   let proactiveMode = null;
@@ -1467,7 +1675,11 @@ async function evaluateGroupMessage(
   } else if (!shouldReply && !reactionQualifies && !directlyAddressed && !inBotDialogue) {
     const pcfg = proactive.proactiveConfig();
     const confident = decision.opportunityConfidence >= pcfg.confidence;
-    if (confident && decision.opportunity === "help" && proactive.checkHelp(groupId).ok) {
+    const deferToDangling = dangling.danglingConfig().mode === "live" && dangling.hasCandidate(groupId, senderId);
+    if (confident && decision.opportunity === "help" && deferToDangling) {
+      require("./observability/activity").record("dangling", { chat: groupId, outcome: "ditunda", mode: "live" });
+      return { action: "deferred", decision };
+    } else if (confident && decision.opportunity === "help" && proactive.checkHelp(groupId).ok) {
       proactiveMode = "help";
       proactive.markHelp(groupId);
     } else if (confident && decision.opportunity === "social" && featureSettings.isEnabled(groupId, "sosial") && proactive.checkSocial(groupId, Date.now(), { history: historySnapshot }).ok) {
@@ -1615,6 +1827,17 @@ async function evaluateGroupMessage(
   return { action: "ignore", decision };
 }
 
+// Koreksi singkat peminta tepat setelah Grad membuat jadwal ("Lah ga gitu") membatalkan
+// jadwal itu (kasus 27/11: jadwal salah tetap jalan walau sudah dikoreksi). Catatan
+// sistem ditempel ke entri supaya Jev/GLM tahu jadwalnya sudah batal.
+function applyScheduleCorrection({ entry, chatId, senderId, text }) {
+  const cancelled = schedules.cancelOnCorrection({ chatId, senderId, text });
+  if (!cancelled) return null;
+  entry.text = `${entry.text} [sistem: jadwal "${String(cancelled.text).slice(0, 120)}" yang tadi kamu buat sudah dibatalkan otomatis karena koreksi ini (jangan bilang jadwalnya belum dibuat); tanyakan maksud yang benar, jangan buat ulang jadwal yang sama]`;
+  console.log(`[JADWAL] ${cancelled.id} dibatalkan karena koreksi peminta`);
+  return cancelled;
+}
+
 function processGroupMessage(args) {
   if (!isConfigured()) return Promise.resolve({ action: "disabled" });
   if (args.sock) latestSock = args.sock;
@@ -1635,6 +1858,8 @@ function processGroupMessage(args) {
     messageKey: args.message?.key,
     messageRef: args.message,
   });
+  applyScheduleCorrection({ entry, chatId: groupId, senderId, text });
+  dangling.note(groupId, { at: entry.at, sender: senderName, senderId, text, addressedBot: explicitMention || replyToBot, quoted: args.quotedText, entryId: entry.entry_id, messageRef: args.message });
 
   // Rem M5: "grad diem dulu" / "jangan nimbrung" → jalur proaktif mati beberapa jam
   // (panggilan langsung tetap dijawab). Loop yang sedang jalan ikut dihentikan.
@@ -1686,6 +1911,12 @@ function processGroupMessage(args) {
   return queueEvaluation(args, { entry, scheduledEpoch, lane, active });
 }
 
+// Debounce berjalan (reset tiap pesan baru) dengan batas total sejak pesan pertama.
+function debounceDelay(firstAt, baseMs, maxMs) {
+  if (!maxMs || maxMs < baseMs) return baseMs;
+  return Math.max(0, Math.min(baseMs, firstAt + maxMs - Date.now()));
+}
+
 function queueEvaluation(args, { entry, scheduledEpoch, lane = "main", active = null }) {
   const { groupId } = args;
   active?.inject(entry);
@@ -1699,11 +1930,18 @@ function queueEvaluation(args, { entry, scheduledEpoch, lane = "main", active = 
   const previous = pendingGroups.get(key);
   if (previous) {
     clearTimeout(previous.timer);
+    previous.cancelHold?.();
     previous.resolve({ action: "superseded" });
   }
+  const firstAt = previous?.firstAt || Date.now();
+  const delay = debounceDelay(firstAt, config().debounceMs, config().debounceMaxMs);
+  // Yang ditunggu hanya pengirim pesan di jendela debounce ini, bukan siapa pun yang mengetik.
+  const typingJids = [...new Set([...(previous?.typingJids || []), ...typing.actorJids(args.message, groupId)])];
+  typing.watchChat(groupId);
 
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
+    const pending = { timer: null, resolve, firstAt, typingJids, cancelHold: null };
+    const fire = () => {
       pendingGroups.delete(key);
       // Snapshot tunggal dipakai Jev dan GLM agar pesan yang datang saat API
       // berjalan tidak bocor ke balasan yang sedang diproses.
@@ -1726,13 +1964,25 @@ function queueEvaluation(args, { entry, scheduledEpoch, lane = "main", active = 
         finish({ action: "error" });
       });
       evaluationChains.set(key, run);
-    }, config().debounceMs);
-
-    pendingGroups.set(key, { timer, resolve });
+    };
+    pending.timer = setTimeout(() => {
+      // Owner 28 Nov: "keterima → kebaca masih lama". Centang biru begitu jeda tunggu habis
+      // (pesan ini memang yang terbaru); menunggu orang mengetik & antrean evaluasi hanya
+      // menunda BALASAN, bukan tanda dibaca.
+      if (args.sock && args.message) markRead(args.sock, args.message).catch?.(() => {});
+      pending.cancelHold = typing.holdWhileTyping({ chatId: groupId, jids: typingJids, firstAt, label: args.senderName }, fire);
+    }, delay);
+    pendingGroups.set(key, pending);
   });
 }
 
 module.exports = {
+  applyScheduleCorrection,
+  debounceDelay,
+  sendTagged,
+  makePollControl,
+  makeButtonControl,
+  scheduleControl,
   pickFailureText,
   buildChatMessages,
   decideAction,

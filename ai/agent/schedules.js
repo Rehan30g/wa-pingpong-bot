@@ -5,7 +5,16 @@ const scheduler = require("../scheduler");
 const humanize = require("../humanize");
 
 const DAY = 86_400_000;
+const MINUTE = 60_000;
 const MAX_PER_CHAT = 30;
+// Gerbang tanya-dulu (owner 27 Nov): permintaan jadwal yang ambigu ditanyakan sekali
+// sebelum dibuat. Jawaban peminta dalam jendela ini langsung dijadwalkan (tidak ditanya lagi).
+const CLARIFY_WINDOW_MS = 30 * MINUTE;
+// Koreksi singkat dari peminta tepat setelah jadwal dibuat ("Lah ga gitu") membatalkan jadwal itu.
+const CORRECTION_WINDOW_MS = 10 * MINUTE;
+const CORRECTION_PATTERN = /^(?:lah|loh|eh|bukan,?|ih|wkwk|aduh)?\s*(?:(?:ga|gak|nggak|ngga|enggak|tidak|tdk|tra|bukan|bkn)\s+(?:gitu|begitu|gt|gtu|gituu|itu\s+maksud\w*|maksud\w*\s+gitu|kayak\s+gitu|kek\s+gitu)|salah(?:\s+(?:grad|woi|bro))?|batal(?:in)?(?:\s+aja)?|ga\s*usah|gausah|nggak\s+usah|tra\s+usah|jangan)\b/i;
+const pendingClarify = new Map();
+const recentlyCreated = new Map();
 const DAY_NAMES = ["", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"];
 
 function witEpoch({ year, month, day, hour, minute }) {
@@ -69,8 +78,65 @@ function chatJobs(chatId) {
  * Kontrol jadwal yang terikat pada satu chat (dipakai tools agent loop).
  * @param {object} opts { chatId, isDm, createdBy }
  */
-function forChat({ chatId, isDm = false, createdBy = null, now = () => Date.now() }) {
+function cleanOrigin(origin, at) {
+  if (!origin) return null;
   return {
+    by: String(origin.by || "").slice(0, 80) || null,
+    by_id: origin.byId ? String(origin.byId).slice(0, 40) : null,
+    text: String(origin.text || "").slice(0, 300),
+    at: Number.isFinite(origin.at) ? origin.at : at,
+    context: (origin.context || []).slice(-8).map((line) => String(line).slice(0, 200)),
+  };
+}
+
+/**
+ * Pesan baru di chat: bila itu koreksi singkat dari peminta (≤10 menit setelah jadwal
+ * dibuat), jadwal terbaru miliknya dibatalkan. Mengembalikan deskripsi jadwal yang batal.
+ */
+function cancelOnCorrection({ chatId, senderId, text, at = Date.now() }) {
+  const list = recentlyCreated.get(chatId);
+  if (!list?.length) return null;
+  const fresh = list.filter((item) => at - item.at <= CORRECTION_WINDOW_MS);
+  recentlyCreated.set(chatId, fresh);
+  const body = String(text || "").replace(/@\S+/g, " ").replace(/[^\p{L}\p{N}\s,]/gu, " ").replace(/\s+/g, " ").trim();
+  if (!body || body.split(" ").length > 10 || !CORRECTION_PATTERN.test(body)) return null;
+  const target = [...fresh].reverse().find((item) => item.createdBy && item.createdBy === senderId);
+  if (!target) return null;
+  recentlyCreated.set(chatId, fresh.filter((item) => item !== target));
+  // Habis dikoreksi, permintaan jadwal berikutnya wajib diperiksa perencana lagi.
+  pendingClarify.delete(`${chatId}|${senderId}`);
+  const job = chatJobs(chatId).find((item) => item.id === target.jobId);
+  if (!job) return null;
+  scheduler.cancelJob(job.id);
+  try { require("../observability/activity").record("job", { id: job.id, action: "cancel", by: "koreksi_peminta" }); } catch {}
+  return describe(job);
+}
+
+function forChat({ chatId, isDm = false, createdBy = null, origin = null, review = null, now = () => Date.now() }) {
+  return {
+    /**
+     * Jalur tool `schedule`: permintaan ambigu ditanyakan dulu (sekali), baru dijadwalkan.
+     * review = perencana; null/error = langsung buat (perilaku lama).
+     */
+    async createReviewed(args) {
+      const key = `${chatId}|${createdBy || "-"}`;
+      const askedAt = pendingClarify.get(key);
+      const alreadyAsked = Number.isFinite(askedAt) && now() - askedAt < CLARIFY_WINDOW_MS;
+      if (review && !alreadyAsked && parseWit(args?.at) && String(args?.text || "").trim()) {
+        const verdict = await review({ proposal: args }).catch(() => null);
+        if (verdict?.aksi === "tanya") {
+          pendingClarify.set(key, now());
+          return {
+            ok: false,
+            needs_clarification: true,
+            question: verdict.pertanyaan,
+            note: "Jadwal BELUM dibuat karena permintaannya ambigu. Tanyakan pertanyaan ini singkat ke peminta (boleh diparafrasa sesuai gaya obrolan). Jangan bilang sudah dicatat/dijadwalkan. Setelah dijawab, panggil schedule lagi.",
+          };
+        }
+      }
+      pendingClarify.delete(key);
+      return this.create(args);
+    },
     create({ kind = "reminder", text, at, repeat = "none", days = [] }) {
       const body = String(text || "").trim().slice(0, 500);
       if (!body) return { error: "isi pengingat/tugas kosong" };
@@ -91,9 +157,10 @@ function forChat({ chatId, isDm = false, createdBy = null, now = () => Date.now(
       const job = scheduler.scheduleJob({
         type: kind === "task" ? "chat_task" : "chat_reminder",
         fire_at: fireAt,
-        payload: { chatId, isDm, text: body, recurrence, createdBy },
+        payload: { chatId, isDm, text: body, recurrence, createdBy, origin: cleanOrigin(origin, current) },
       });
       if (!job) return { error: "jadwal gagal disimpan" };
+      recentlyCreated.set(chatId, [...(recentlyCreated.get(chatId) || []), { jobId: job.id, createdBy, at: current }].slice(-10));
       return { ok: true, ...describe(job) };
     },
     list() {
@@ -108,4 +175,9 @@ function forChat({ chatId, isDm = false, createdBy = null, now = () => Date.now(
   };
 }
 
-module.exports = { formatWit, forChat, nextOccurrence, parseWit, witWeekday };
+function resetScheduleGuards() {
+  pendingClarify.clear();
+  recentlyCreated.clear();
+}
+
+module.exports = { CORRECTION_PATTERN, cancelOnCorrection, formatWit, forChat, nextOccurrence, parseWit, resetScheduleGuards, witWeekday };

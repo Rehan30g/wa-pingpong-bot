@@ -1,10 +1,11 @@
 const groupAgent = require("./group-agent");
 const memoryStore = require("./memory-store");
 const humanize = require("./humanize");
+const typing = require("./typing");
 const { createJevClient } = require("./providers/jev-client");
 const { createGlmClient } = require("./providers/glm-client");
 const activeLoops = require("./agent/active-loops");
-const { agentInstructions, runAgentLoop } = require("./agent/loop");
+const { agentInstructions, clockLine, runAgentLoop } = require("./agent/loop");
 const { PERSONA, humorBrake } = require("./agent/persona");
 const decency = require("./agent/decency");
 const effort = require("./agent/effort");
@@ -38,7 +39,7 @@ function dmConfig() {
   const base = groupAgent.config();
   return {
     ...base,
-    dmDebounceMs: Math.max(0, envNumber("AI_DM_DEBOUNCE_MS", 700)),
+    dmDebounceMs: Math.max(0, envNumber("AI_DM_DEBOUNCE_MS", 3_000)),
     dmIgnoreConfidence: envNumber("AI_DM_IGNORE_CONFIDENCE", 0.7),
     dmMinDelayMs: envNumber("AI_DM_MIN_DELAY_MS", 500),
     dmMaxDelayMs: envNumber("AI_DM_MAX_DELAY_MS", 2_200),
@@ -200,8 +201,10 @@ function buildDirectMessages({ phone, latestMessage, quotedText, media, historyS
     "Konteks chat pribadi:",
     profile ? `Catatan tentang dia:\n${profile}` : "",
     dm.glm && dm.glm !== "Belum ada memori DM." ? `Memori percakapan sebelumnya:\n${dm.glm}` : "",
-    groupContext,
+    // groupContext di belakang riwayat DM: isinya berubah tiap ada obrolan grup, dan di depan
+    // ia memutus prompt cache untuk seluruh riwayat DM (28 Nov).
     conversation ? `Percakapan terakhir:\n${conversation}` : "(belum ada konteks)",
+    groupContext,
     quotedText ? `Pesan yang dibalas: ${quotedText}` : "",
     `Pesan terbaru dari ${latestMessage.sender}: ${latestMessage.text}`,
     mediaPart
@@ -216,6 +219,7 @@ function buildDirectMessages({ phone, latestMessage, quotedText, media, historyS
     rememberedFacts.length ? `Hal yang kamu ingat di chat ini (pakai bila relevan):\n${rememberedFacts.join("\n")}` : "",
     decency.promptNote(decency.lewdContext(historySnapshot)),
     humorBrake(historySnapshot),
+    clockLine(),
   ].filter(Boolean).join("\n");
 
   return [
@@ -303,6 +307,8 @@ async function generateDirectReply({ handle = null, sendProgress = null, sock = 
       skills: features.has("skill") ? require("./skills").forFeatures(features) : null,
       documents: features.has("dokumen") ? groupAgent.makeDocumentReader({ chatId: phoneJid(args.phone), historyKey: key }) : null,
       outbox: { media: [] },
+      polls: features.has("polling") ? groupAgent.makePollControl({ chatId: phoneJid(args.phone), historyKey: key }) : null,
+      buttons: features.has("tombol") ? groupAgent.makeButtonControl({ chatId: phoneJid(args.phone), historyKey: key }) : null,
       background: features.has("latar") && sock ? groupAgent.makeBackgroundControl({ chatId: phoneJid(args.phone), historyKey: key, isDm: true, latestMessage: args.latestMessage, requestRef, sock }) : null,
       mediaEditor: features.has("edit_media") ? groupAgent.makeMediaEditor({ chatId: phoneJid(args.phone), historyKey: key }) : null,
       watchVideo: features.has("media") ? groupAgent.makeVideoWatcher({ historyKey: key }) : null,
@@ -310,7 +316,7 @@ async function generateDirectReply({ handle = null, sendProgress = null, sock = 
       hasStickerMessages: Boolean(stickers) && groupAgent.historyHasStickers(args.historySnapshot || []),
       notebook: notes,
       compactMemory: () => memoryStore.getDmMemory(args.phone).glm,
-      schedules: features.has("reminder") ? require("./agent/schedules").forChat({ chatId: phoneJid(args.phone), isDm: true, createdBy: args.phone }) : null,
+      schedules: features.has("reminder") ? groupAgent.scheduleControl({ chatId: phoneJid(args.phone), isDm: true, latestMessage: { ...(args.latestMessage || {}), sender_id: memoryStore.normalizePhone(args.phone) }, snapshot: args.historySnapshot || [] }) : null,
       saveSticker: stickers ? groupAgent.makeStickerSaver({ chatId: phoneJid(args.phone), historyKey: key, isDm: true, requester: args.latestMessage?.sender, requesterId: args.phone, stickers }) : null,
       seenMedia: groupAgent.initiallyVisibleMedia({ historySnapshot: args.historySnapshot || [], latestMessage: args.latestMessage || {}, media: args.media, features }),
       reaction,
@@ -368,13 +374,13 @@ async function generateProactive(phone, { reason = "menyapa" } = {}) {
   return groupAgent.cleanReply(response.text, 160);
 }
 
-async function deliverDirect(sock, jid, text, { message, cfg, split = true, parts: givenParts = null } = {}) {
+async function deliverDirect(sock, jid, text, { message, cfg, split = true, parts: givenParts = null, typingSince = null } = {}) {
   const value = String(text || "").trim();
   if (!value) return;
   try {
     await sock?.sendPresenceUpdate?.("composing", jid);
   } catch {}
-  await humanize.sleep(humanize.replyDelayMs(value, { min: cfg.dmMinDelayMs, max: cfg.dmMaxDelayMs }));
+  await humanize.sleep(humanize.remainingDelayMs(value, { min: cfg.dmMinDelayMs, max: cfg.dmMaxDelayMs }, typingSince));
   const parts = givenParts?.length > 1 ? givenParts : split ? humanize.splitReply(value) : [value];
   let firstSent = null;
   for (let index = 0; index < parts.length; index++) {
@@ -448,6 +454,7 @@ async function evaluateDirectMessage(
   if (!shouldReply) return { action: "ignore", decision };
 
   await groupAgent.setTyping(sock, target, "composing");
+  const typingSince = Date.now();
   const handle = activeLoops.begin(key);
   handle.requesterId = phone;
   const typingTimer = setInterval(() => groupAgent.setTyping(sock, target, "composing"), 8_000);
@@ -472,7 +479,7 @@ async function evaluateDirectMessage(
     const quotedMessage = groupAgent.replyTargetForEntry(historySnapshot, generated.replyToEntryId);
     if (generated.text) {
       // Jawaban berformat daftar (hasil tugas) dikirim utuh; obrolan boleh dipecah.
-      const sent = await deliverDirect(sock, target, generated.text, { message: quotedMessage, cfg, split: !generated.usedTools && !generated.text.includes("\n"), parts: generated.bubbles });
+      const sent = await deliverDirect(sock, target, generated.text, { message: quotedMessage, cfg, split: !generated.usedTools && !generated.text.includes("\n"), parts: generated.bubbles, typingSince });
       groupAgent.remember(key, {
         sender: cfg.botName,
         senderId: "BOT",
@@ -542,6 +549,7 @@ function processDirectMessage(args) {
     messageKey: args.message?.key,
     messageRef: args.message,
   });
+  groupAgent.applyScheduleCorrection({ entry, chatId: phoneJid(phone), senderId: phone, text: args.text });
 
   const active = activeLoops.get(key);
   if (active) {
@@ -558,11 +566,18 @@ function processDirectMessage(args) {
   const previous = dmPending.get(key);
   if (previous) {
     clearTimeout(previous.timer);
+    previous.cancelHold?.();
     previous.resolve({ action: "superseded" });
   }
+  const firstAt = previous?.firstAt || Date.now();
+  const delay = groupAgent.debounceDelay(firstAt, dmConfig().dmDebounceMs, groupAgent.config().debounceMaxMs);
+  const chatJid = args.jid || phoneJid(phone);
+  const typingJids = [...new Set([...(previous?.typingJids || []), ...typing.actorJids(args.message, chatJid)])];
+  typing.watchChat(chatJid);
 
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
+    const pending = { timer: null, resolve, firstAt, typingJids, cancelHold: null };
+    const fire = () => {
       dmPending.delete(key);
       const historySnapshot = groupAgent.getHistory(key);
       const previousRun = (dmChains.get(key) || Promise.resolve()).catch(() => {});
@@ -580,9 +595,13 @@ function processDirectMessage(args) {
         finish({ action: "error" });
       });
       dmChains.set(key, run);
-    }, dmConfig().dmDebounceMs);
-
-    dmPending.set(key, { timer, resolve });
+    };
+    pending.timer = setTimeout(() => {
+      // Tanda dibaca begitu jeda tunggu habis; menunggu yang mengetik hanya menunda balasan.
+      if (args.sock && args.message) Promise.resolve(groupAgent.markRead(args.sock, args.message)).catch(() => {});
+      pending.cancelHold = typing.holdWhileTyping({ chatId: chatJid, jids: typingJids, firstAt, label: args.senderName || "lawan chat" }, fire);
+    }, delay);
+    dmPending.set(key, pending);
   });
 }
 
@@ -591,6 +610,7 @@ function clearDirectConversation(phone) {
   const pending = dmPending.get(key);
   if (pending) {
     clearTimeout(pending.timer);
+    pending.cancelHold?.();
     pending.resolve({ action: "superseded" });
     dmPending.delete(key);
   }

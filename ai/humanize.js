@@ -58,6 +58,14 @@ function replyDelayMs(text, { min = 500, max = 2_200, perChar = 25, cap = 5_000 
   return Math.round((base + jitter) * scale);
 }
 
+// Jeda "mengetik" dikurangi waktu yang sudah lewat sejak status mengetik tampil (selama
+// model berpikir orang sudah melihat "mengetik…"); owner 28 Nov: respons terasa lambat.
+function remainingDelayMs(text, opts = {}, typingSince = null) {
+  const full = replyDelayMs(text, opts);
+  if (!typingSince) return full;
+  return Math.max(0, full - (Date.now() - typingSince));
+}
+
 function splitReply(text, { maxParts = 2, threshold = 140 } = {}) {
   const value = String(text || "").trim();
   if (value.length < threshold || maxParts < 2) return [value];
@@ -76,6 +84,40 @@ function splitReply(text, { maxParts = 2, threshold = 140 } = {}) {
   }
   if (current) parts.push(current);
   return parts.filter(Boolean).slice(0, maxParts);
+}
+
+// Owner 26 Nov: "bikin lebih sering" kirim beruntun. GLM jarang menulis [[lanjut]]
+// sendiri, jadi balasan satu paragraf dipecah di kode seperti orang ngetik:
+// per kalimat, atau satu kalimat berkoma jadi "belum" + "kenapa emang?".
+// Daftar, teks multi-baris, dan teks panjang tidak disentuh. AI_AUTO_BUBBLES=false mematikan.
+const ABBREVIATION_END = /(?:^|[\s(])(?:[a-z]\.[a-z]|a\.n|dll|dsb|dst|no|jl|jln|dr|drg|bpk|bp|ibu|sdr|sdri|pt|cv|tgl|hlm|kec|kab|kel|prof|ir|st|mr|mrs|ms|vs|yth|ttd|rp)\.$/i;
+
+function chatBubbles(text, { maxParts = 3, maxChars = 420 } = {}) {
+  const value = String(text || "").trim();
+  if (process.env.AI_AUTO_BUBBLES === "false") return [value];
+  if (!value || value.length > maxChars || value.includes("\n") || /https?:\/\//i.test(value)) return [value];
+  const words = (piece) => piece.split(/\s+/).filter(Boolean).length;
+  let parts = value.split(/(?<=[.!?…])\s+/).map((piece) => piece.trim()).filter(Boolean);
+  // Titik singkatan bukan akhir kalimat (28 Nov: "BCA 1234567890 a.n." | "Kas Kelas").
+  parts = parts.reduce((acc, piece) => {
+    if (acc.length && ABBREVIATION_END.test(acc.at(-1))) acc[acc.length - 1] += ` ${piece}`;
+    else acc.push(piece);
+    return acc;
+  }, []);
+  if (parts.length === 1) {
+    // Satu kalimat: pecah di koma pertama bila sisi kanan cukup berisi (≥2 kata)
+    // dan sisi kiri pendek (reaksi/jawaban singkat), mis. "ga ikutan ah, dua-duanya bebas".
+    const match = value.match(/^([^,]{1,40}),\s+(.+)$/s);
+    if (match && words(match[1]) <= 5 && words(match[2]) >= 2) parts = [match[1], match[2]];
+  }
+  // Pecahan super pendek (≤2 kata, mis. "Oh.") digabung ke berikutnya supaya tidak spam.
+  const merged = [];
+  for (const piece of parts) {
+    if (merged.length && words(merged.at(-1)) <= 1 && /[.!]$/.test(merged.at(-1))) merged[merged.length - 1] += ` ${piece}`;
+    else merged.push(piece);
+  }
+  if (merged.length <= maxParts) return merged;
+  return [...merged.slice(0, maxParts - 1), merged.slice(maxParts - 1).join(" ")];
 }
 
 const BROADCAST_PATTERNS = [
@@ -129,7 +171,9 @@ function parseReminderRequest(text, now = Date.now()) {
 }
 
 module.exports = {
+  remainingDelayMs,
   BROADCAST_PATTERNS,
+  chatBubbles,
   detectBroadcastIntent,
   detectOptIn,
   detectOptOut,
