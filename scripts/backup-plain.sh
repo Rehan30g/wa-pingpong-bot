@@ -29,7 +29,7 @@ git pull -q --ff-only
 mkdir -p plain/grad
 # node_modules & cache Pyodide dibuat ulang saat pulih; DB stiker disalin terpisah supaya utuh (WAL).
 rsync -a --delete \
-  --exclude node_modules/ --exclude data/pyodide-cache/ --exclude data/logs/ --exclude data/kandang/ --exclude 'data/archive/index.db*' \
+  --exclude node_modules/ --exclude data/pyodide-cache/ --exclude data/logs/ --exclude data/kandang/ --exclude data/kirim-owner/ --exclude 'data/archive/index.db*' \
   --exclude 'data/stickers/stickers.db*' --exclude '*.tmp' \
   "$BOT_DIR/" plain/grad/
 
