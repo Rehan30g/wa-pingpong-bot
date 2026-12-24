@@ -577,8 +577,9 @@ test("provider per langkah: obrolan → tier fast, langkah setelah tool → tier
   try {
     const sock = { sendMessage: async () => ({ key: { id: "b" } }), readMessages: async () => {}, sendPresenceUpdate: async () => {} };
     await groupAgent.processGroupMessage({ sock, message: { key: { id: "tier1", remoteJid: GROUP } }, groupId: GROUP, senderId: PHONE, senderName: "Rehan", text: "@Grad inget jadwal kita ga", explicitMention: true, replyToBot: false, quotedText: "" });
-    assert.deepEqual(mock.state.chat[0].provider, { order: ["provA/fp8", "provB"], allow_fallbacks: true });
-    assert.deepEqual(mock.state.chat[1].provider, { sort: "throughput", allow_fallbacks: true });
+    // Owner 22 Des: Grad selalu "token pertama tercepat", dan cadangan pun harus < $1 per juta output.
+    for (const call of mock.state.chat) assert.deepEqual(call.provider, { sort: "latency", allow_fallbacks: true, max_price: { completion: 0.999 } });
+    assert.deepEqual(providerPreference("tps"), { sort: "throughput", allow_fallbacks: true, max_price: { completion: 0.999 } });
   } finally {
     await mock.stop();
   }
@@ -608,13 +609,32 @@ test("pemilih provider live: fast = waktu total (TTFT + token/throughput), balan
   picker.reset();
 });
 
-test("Jev menilai berat pekerjaan (pertanyaan opsional di panggilan yang sama) → tier provider langkah pertama", async () => {
-  const old = { fast: process.env.GLM_PROVIDER_FAST, balanced: process.env.GLM_PROVIDER_BALANCED };
-  process.env.GLM_PROVIDER_FAST = "cepat";
-  process.env.GLM_PROVIDER_BALANCED = "hemat";
+test("provider: Grad = token pertama tercepat, subagent = token/detik tertinggi, output wajib < $1; pemimpin lama bertahan bila selisih tipis", () => {
+  const picker = require("../ai/providers/provider-picker");
+  const ep = (tag, latency, tps, completion, uptime = 99.9) => ({ tag, latency_last_30m: { p50: latency }, throughput_last_30m: { p50: tps }, pricing: { prompt: 0.1 / 1e6, completion: completion / 1e6 }, uptime_last_30m: uptime, supported_parameters: ["tools"] });
+  const list = [ep("cepat-mulai", 280, 200, 0.42), ep("ngebut", 500, 390, 0.48), ep("sedolar", 100, 900, 1.0), ep("mulai-cepat-tapi-lelet", 150, 40, 0.2), ep("sering-down", 100, 900, 0.1, 80), ep("biasa", 600, 210, 0.3)];
+  const ranking = picker.rankEndpoints(list, { minUptime: 98, size: 4 }, "x/y");
+  assert.equal(ranking.ttft[0], "cepat-mulai");
+  assert.equal(ranking.tps[0], "ngebut");
+  for (const tag of ["sedolar", "sering-down"]) assert.ok(![...ranking.ttft, ...ranking.tps].includes(tag), tag);
+  const next = picker.keepLeader(picker.rankEndpoints([ep("cepat-mulai", 300, 200, 0.42), ep("biasa", 280, 210, 0.3), ep("ngebut", 500, 200, 0.48)], { minUptime: 98, size: 4 }, "x/y"), ranking);
+  assert.equal(next.ttft[0], "cepat-mulai", "300 vs 280 ms: cache lebih berharga");
+  const moved = picker.keepLeader(picker.rankEndpoints([ep("cepat-mulai", 900, 200, 0.42), ep("biasa", 280, 210, 0.3)], { minUptime: 98, size: 4 }, "x/y"), ranking);
+  assert.equal(moved.ttft[0], "biasa", "melambat jauh → pindah");
+  // Hasil ukur sendiri mengalahkan statistik; yang gagal diukur tidak dipakai.
+  picker.setMeasured("x/y", { "cepat-mulai": { latency: 1700, tps: 150 }, ngebut: { failed: "429" }, biasa: { latency: 500, tps: 300 }, "mulai-cepat-tapi-lelet": { latency: 600, tps: 50 } });
+  const own = picker.rankEndpoints(list, { minUptime: 98, size: 4 }, "x/y");
+  assert.equal(own.ttft[0], "biasa");
+  assert.ok(!own.tps.includes("ngebut"));
+  picker.reset();
+});
+
+test("Jev menilai berat pekerjaan (pertanyaan opsional di panggilan yang sama) → model langkah pertama", async () => {
+  const old = { CHAT_MODEL_FAST: process.env.CHAT_MODEL_FAST, CHAT_MODEL: process.env.CHAT_MODEL };
+  process.env.CHAT_MODEL_FAST = "uji/cepat";
+  process.env.CHAT_MODEL = "uji/hemat";
   test.after(() => {
-    for (const [tier, value] of Object.entries(old)) {
-      const key = `GLM_PROVIDER_${tier.toUpperCase()}`;
+    for (const [key, value] of Object.entries(old)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
@@ -627,13 +647,13 @@ test("Jev menilai berat pekerjaan (pertanyaan opsional di panggilan yang sama) �
     mock.script.effort = { choice: "elaborate", confidence: 0.9 };
     await send("@Grad bandingin hp A dan B lengkap", "e1");
     assert.ok(mock.state.decisions[0].questions.effort, "effort ikut ditanyakan ke Jev");
-    assert.deepEqual(mock.state.chat[0].provider.order, ["hemat"]);
+    assert.equal(mock.state.chat[0].model, "uji/hemat");
     mock.script.effort = { choice: "elaborate", confidence: 0.4 };
     await send("@Grad yang tadi gimana", "e2");
-    assert.deepEqual(mock.state.chat[1].provider.order, ["cepat"], "keyakinan rendah → fast");
+    assert.equal(mock.state.chat[1].model, "uji/cepat", "keyakinan rendah → fast");
     mock.script.effort = null;
     await send("@Grad pagi", "e3");
-    assert.deepEqual(mock.state.chat[2].provider.order, ["cepat"], "tanpa jawaban effort → fast");
+    assert.equal(mock.state.chat[2].model, "uji/cepat", "tanpa jawaban effort → fast");
     process.env.AGENT_JEV_EFFORT = "false";
     await send("@Grad pagi lagi", "e4");
     assert.ok(!mock.state.decisions.at(-1).questions.effort, "bisa dimatikan");
@@ -658,6 +678,21 @@ test("ack ke Grad: langkah yang hanya react langsung selesai (satu panggilan GLM
   } finally {
     if (old === undefined) delete process.env.AGENT_PROGRESS_AFTER_MS;
     else process.env.AGENT_PROGRESS_AFTER_MS = old;
+    await mock.stop();
+  }
+});
+
+test("pertanyaan nyata tidak boleh hanya dibalas reaction: dipaksa menjawab teks sekali", async () => {
+  groupAgent.resetHistories();
+  const mock = await createMockOpenRouter({ decision: { choice: "react_ack", confidence: 0.9 }, chat: [{ content: null, tool_calls: [toolCall("react", { emoji: "👍" })] }, "bali atau jogja, dua-duanya enak buat tahun baruan"] }).start();
+  try {
+    const sent = [];
+    const sock = { sendMessage: async (jid, content) => { sent.push(content); return { key: { id: "b" } }; }, readMessages: async () => {}, sendPresenceUpdate: async () => {} };
+    const qr = await groupAgent.processGroupMessage({ sock, message: { key: { id: "q1", remoteJid: GROUP } }, groupId: GROUP, senderId: PHONE, senderName: "Tito", text: "@Grad , tahun baru enak nya kemana ee ?", explicitMention: true, replyToBot: false, quotedText: "" });
+    assert.equal(qr.action, "reply");
+    assert.deepEqual(qr.toolCounts, { react: 1 });
+    assert.ok(sent.some((item) => typeof item.text === "string" && /bali atau jogja/.test(item.text)), "ada jawaban teks");
+  } finally {
     await mock.stop();
   }
 });

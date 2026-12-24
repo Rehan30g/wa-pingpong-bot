@@ -76,10 +76,10 @@ function reviewSummaryText(summary) {
 /**
  * @returns {Promise<boolean>} true bila command ditangani.
  */
-async function handleStickerCommand({ sock, jid, cmd, text = cmd, fromOwner }) {
+async function handleStickerCommand({ sock, jid, cmd, text = cmd, fromOwner, deny = (message) => sock.sendMessage(jid, { text: message }) }) {
   if (cmd !== "/stiker" && !cmd.startsWith("/stiker ")) return false;
   if (!fromOwner) {
-    await sock.sendMessage(jid, { text: "❌ Hanya owner yang bisa mengatur koleksi stiker Grad." });
+    await deny("❌ Hanya owner yang bisa mengatur koleksi stiker Grad.");
     return true;
   }
   const [, action = "", target = "", ...rest] = String(text).trim().split(/\s+/);
@@ -102,7 +102,7 @@ async function handleStickerCommand({ sock, jid, cmd, text = cmd, fromOwner }) {
         await sock.sendMessage(jid, { text: `Stiker ${sticker.id} tidak ada di koleksi (status: ${sticker.status}).` });
         return true;
       }
-      await library.remove(sticker.sha, { reason: rest.join(" ") || "dibuang manual oleh owner", source: "owner" });
+      await library.remove(sticker.sha, { reason: rest.join(" ") || "dibuang manual oleh owner", source: "owner", ban: true });
       await sock.sendMessage(jid, { text: `🗑️ Stiker ${sticker.id} "${sticker.label}" dibuang dari koleksi.` });
       return true;
     }

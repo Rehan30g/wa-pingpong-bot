@@ -45,8 +45,10 @@ function toMp3(input, { maxSec = audioConfig().maxSec, ffmpeg = process.env.FFMP
   });
 }
 
+// Model cadangan sudah jadi percobaan ulang; timeout 90 dtk + retry membuat voice note bisa tertahan
+// >3 menit bila model utama menggantung. 30 dtk cukup untuk audio terpanjang (AI_MAX_AUDIO_SEC).
 function client() {
-  return createOpenRouterClient({ timeoutMs: 90_000, maxRetries: 1 });
+  return createOpenRouterClient({ timeoutMs: Math.max(5_000, envNumber("AUDIO_TIMEOUT_MS", 30_000)), maxRetries: 0 });
 }
 
 const TRANSCRIPT_SCHEMA = {
@@ -66,6 +68,25 @@ const TRANSCRIPT_SCHEMA = {
         tone: { type: "string" },
         summary: { type: "string" },
         confidence: { type: "number" },
+      },
+    },
+  },
+};
+
+// Voice note biasa hanya memakai transcript/speech/non_speech; field lain memperpanjang keluaran model.
+const VOICE_NOTE_SCHEMA = {
+  type: "json_schema",
+  json_schema: {
+    name: "voice_note",
+    strict: true,
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["transcript", "speech", "non_speech"],
+      properties: {
+        transcript: { type: "string" },
+        speech: { type: "boolean" },
+        non_speech: { type: "array", items: { type: "string" } },
       },
     },
   },
@@ -125,19 +146,22 @@ function parseTranscript(content) {
   return parsed;
 }
 
-async function transcribe({ mp3, botName, participants, recent, http } = {}) {
+// Suara pendek yang menempel di stiker (WA baru): yang berguna bagi Grad adalah rasanya, bukan durasinya.
+const STICKER_SOUND_PROMPT = "Ini suara pendek yang menempel di sebuah stiker. Kalau ada ucapan atau lirik, transkripsikan apa adanya. Isi non_speech dengan ciri suaranya (genre/suasana musik, alat musik, efek suara, tawa). summary = satu kalimat yang menggambarkan apa yang terdengar dan suasananya (tanpa menyebut durasi).";
+
+async function transcribe({ mp3, botName, participants, recent, http, kind } = {}) {
   return withFallback({
     messages: [
       { role: "system", content: earsSystemPrompt({ botName, participants, recent }) },
       {
         role: "user",
         content: [
-          { type: "text", text: "Transkripsikan audio ini apa adanya (pertahankan slang), lalu isi field lainnya. non_speech berisi suara selain ucapan (musik, tawa, bising). summary satu kalimat." },
+          { type: "text", text: kind === "sticker" ? STICKER_SOUND_PROMPT : "Transkripsikan audio ini apa adanya (pertahankan slang). non_speech berisi suara selain ucapan (musik, tawa, bising)." },
           { type: "input_audio", input_audio: { data: mp3.toString("base64"), format: "mp3" } },
         ],
       },
     ],
-    response_format: TRANSCRIPT_SCHEMA,
+    response_format: kind === "sticker" ? TRANSCRIPT_SCHEMA : VOICE_NOTE_SCHEMA,
   }, http, parseTranscript);
 }
 
@@ -178,4 +202,14 @@ function voiceNoteText(result, { seconds, ptt = true, truncated = false } = {}) 
   return `[${label}${cut}${sounds ? `; terdengar: ${sounds}` : ""}] "${String(result.transcript).trim().slice(0, 1_200)}"`;
 }
 
-module.exports = { audioConfig, formatDuration, listen, toMp3, transcribe, voiceNoteText };
+// Teks riwayat untuk suara stiker: tanpa durasi (Grad meniru angka di riwayat dan jadi menyebut "10 detik").
+function stickerSoundText(result) {
+  if (!result) return "[stiker bersuara, suaranya belum bisa didengar]";
+  const speech = result.speech && String(result.transcript || "").trim();
+  const sounds = (result.non_speech || []).filter(Boolean).slice(0, 4).join(", ");
+  const summary = String(result.summary || "").trim().slice(0, 240);
+  const parts = [speech ? `ucapan/lirik: "${String(result.transcript).trim().slice(0, 400)}"` : "", summary || (sounds ? `terdengar: ${sounds}` : "")].filter(Boolean);
+  return `[suara di stiker: ${parts.join("; ") || "ada suara"}]`;
+}
+
+module.exports = { TRANSCRIPT_SCHEMA, audioConfig, formatDuration, listen, stickerSoundText, toMp3, transcribe, voiceNoteText };

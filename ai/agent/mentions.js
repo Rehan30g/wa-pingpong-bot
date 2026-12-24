@@ -13,6 +13,21 @@ function setMentionJidResolver(fn) {
   jidResolver = typeof fn === "function" ? fn : null;
 }
 
+// Rem tag atas suruhan member (9 Des 2026, owner: Bimo sering menyuruh Grad menyampaikan hal tidak
+// berguna ke orang lain dan Grad menurut): peminta non-owner hanya bisa membuat Grad men-tag orang
+// yang sama sekali per TAG_THROTTLE_MS; tag berikutnya jadi nama biasa (tanpa notifikasi).
+const TAG_THROTTLE_MS = 30 * 60_000;
+const tagLog = new Map();
+
+function throttleTag(groupId, requesterPhone, targetPhone, now) {
+  const key = `${groupId}|${requesterPhone}|${targetPhone}`;
+  const last = tagLog.get(key);
+  if (last && now - last < TAG_THROTTLE_MS) return false;
+  tagLog.set(key, now);
+  if (tagLog.size > 500) for (const [k, at] of tagLog) if (now - at >= TAG_THROTTLE_MS) tagLog.delete(k);
+  return true;
+}
+
 const fold = (value) => String(value || "").toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}]/gu, "");
 
 /** Anggota yang dikenal di grup: [{ phone, names: [...] }]. */
@@ -47,7 +62,7 @@ function matchMember(members, token) {
  * Ubah "@Nama" di teks jadi mention sungguhan. Mengembalikan { text, mentions }.
  * allow=false (mis. nimbrung) → semua "@" dibuang menjadi nama biasa.
  */
-async function applyMentions(groupId, text, { history = [], allow = true, max = MAX_MENTIONS } = {}) {
+async function applyMentions(groupId, text, { history = [], allow = true, max = MAX_MENTIONS, throttleFor = null, now = Date.now() } = {}) {
   const value = String(text || "");
   if (!value.includes("@")) return { text: value, mentions: [] };
   const members = allow ? knownMembers(groupId, history) : [];
@@ -57,7 +72,9 @@ async function applyMentions(groupId, text, { history = [], allow = true, max = 
     const [whole, lead, token] = match;
     let replacement = `${lead}${token}`;
     if (allow && !MASS_TAGS.has(fold(token)) && mentions.length < max) {
-      const member = matchMember(members, token);
+      let member = matchMember(members, token);
+      // throttleFor = nomor peminta non-owner; men-tag diri sendiri tidak dibatasi.
+      if (member && throttleFor && member.phone !== throttleFor && !throttleTag(groupId, throttleFor, member.phone, now)) member = null;
       let jid = member ? `${member.phone}@s.whatsapp.net` : null;
       if (member && jidResolver) {
         try {
@@ -78,4 +95,4 @@ async function applyMentions(groupId, text, { history = [], allow = true, max = 
   return { text: result, mentions };
 }
 
-module.exports = { MAX_MENTIONS, applyMentions, knownMembers, matchMember, setMentionJidResolver };
+module.exports = { MAX_MENTIONS, TAG_THROTTLE_MS, applyMentions, knownMembers, matchMember, setMentionJidResolver };

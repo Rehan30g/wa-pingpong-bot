@@ -80,7 +80,7 @@ function fakeGlm(responses) {
 }
 
 const decision = (n, overrides = {}) => ({
-  sticker_id: id(n), decision: "keep", safety: "ok", label: `stiker ${n}`, moods: ["laugh"],
+  sticker_id: id(n), decision: "keep", subject: "kartun", safety: "ok", label: `stiker ${n}`, moods: ["laugh"],
   when_to_use: "saat ada yang lucu", planned_frequency: "sering", scope: "global", reason: "sering dipakai", ...overrides,
 });
 
@@ -338,7 +338,7 @@ test("send_sticker menolak stiker lokal dari grup lain walau id-nya ditebak", as
     const sock = makeSock();
     await groupAgent.processGroupMessage(groupArgs(sock, GROUP_B, "@Grad lucu"));
     const toolResult = JSON.parse(mock.state.chat[1].messages.at(-1).content);
-    assert.match(toolResult.result.error, /tidak ada di koleksi yang boleh dipakai/);
+    assert.match(toolResult.result.error, /tidak ada di koleksi chat ini/);
     assert.deepEqual(sock.sent.map((s) => s.text || "sticker"), ["hehe"]);
   });
 });
@@ -409,7 +409,7 @@ test("save_sticker: 'simpan stiker ini terus kirim' → tersimpan lokal atas per
   try {
     await withMock({
       chat: [
-        { content: null, tool_calls: [toolCall("save_sticker", { entry_id: 0, label: "kaget merah", moods: ["shock"], when_to_use: "saat ada kabar mengejutkan", planned_frequency: "kadang", scope: "local", safety: "ok" }, "c1")] },
+        { content: null, tool_calls: [toolCall("save_sticker", { entry_id: 0, label: "kaget merah", moods: ["shock"], when_to_use: "saat ada kabar mengejutkan", planned_frequency: "kadang", subject: "kartun", scope: "local", safety: "ok" }, "c1")] },
         { content: null, tool_calls: [toolCall("send_sticker", { sticker_id: id(8), placement: "after_text" }, "c2")] },
         "Siap, udah kusimpan.",
       ],
@@ -419,7 +419,7 @@ test("save_sticker: 'simpan stiker ini terus kirim' → tersimpan lokal atas per
       // entry_id pesan ini baru diketahui setelah masuk riwayat; betulkan argumen tool lewat skrip mock.
       const original = groupAgent.processGroupMessage(args);
       const entry = groupAgent.getHistory(GROUP_A).at(-1);
-      mock.script.chat[0].tool_calls[0].function.arguments = JSON.stringify({ entry_id: entry.entry_id, label: "kaget merah", moods: ["shock"], when_to_use: "saat ada kabar mengejutkan", planned_frequency: "kadang", scope: "local", safety: "ok" });
+      mock.script.chat[0].tool_calls[0].function.arguments = JSON.stringify({ entry_id: entry.entry_id, label: "kaget merah", moods: ["shock"], when_to_use: "saat ada kabar mengejutkan", planned_frequency: "kadang", subject: "kartun", scope: "local", safety: "ok" });
       const result = await original;
 
       assert.ok(mock.state.chat[0].tools.some((t) => t.function?.name === "save_sticker"));
@@ -449,7 +449,7 @@ test("save_sticker menolak stiker tidak aman dan menjaga kapasitas", async () =>
       await withMock({ decision: { choice: "ignore", confidence: 0.99 } }, async () => {
         await groupAgent.processGroupMessage(replyToSticker(sock, GROUP_A, "stiker", 9, { explicitMention: false }));
         const entryId = groupAgent.getHistory(GROUP_A).at(-1).entry_id;
-        const base = { entry_id: entryId, label: "x", moods: [], when_to_use: "-", planned_frequency: "jarang", scope: "global" };
+        const base = { entry_id: entryId, label: "x", moods: [], when_to_use: "-", planned_frequency: "jarang", subject: "kartun", scope: "global" };
 
         const unsafe = await saver({ ...base, safety: "nsfw" });
         assert.match(unsafe.error, /tidak aman/);
@@ -495,7 +495,7 @@ test("/stiker lihat, buang, kurasi lewat handleMessage (owner)", async () => {
 
     await send(`/stiker buang ${id(2)} kebanyakan dipakai`);
     assert.match(sock.sent.at(-1).text, /dibuang dari koleksi/);
-    assert.equal((await library.findSticker(id(2))).status, "removed");
+    assert.equal((await library.findSticker(id(2))).status, "blocked");
 
     await send("/stiker kurasi");
     assert.match(sock.sent.at(-1).text, /Kurasi selesai: 1 kandidat dinilai/);
@@ -526,7 +526,7 @@ test("save_sticker menolak stiker yang belum dilihat; lolos setelah get_chat_med
       await groupAgent.processGroupMessage(stickerArgs(sock, GROUP_A, 21));
       await groupAgent.processGroupMessage(stickerArgs(sock, GROUP_A, 22));
       const [older, newer] = groupAgent.getHistory(GROUP_A).map((item) => item.entry_id);
-      const save = (entryId, label, callId) => toolCall("save_sticker", { entry_id: entryId, label, moods: ["laugh"], when_to_use: "-", planned_frequency: "kadang", scope: "global", safety: "ok" }, callId);
+      const save = (entryId, label, callId) => toolCall("save_sticker", { entry_id: entryId, label, moods: ["laugh"], when_to_use: "-", planned_frequency: "kadang", subject: "kartun", scope: "global", safety: "ok" }, callId);
       mock.script.decision = { choice: "reply", confidence: 0.95 };
       mock.script.chat = [
         { content: null, tool_calls: [save(newer, "baru", "c1"), save(older, "tebakan", "c2"), toolCall("get_chat_media", { entry_id: older }, "c3")] },
@@ -599,4 +599,23 @@ test("statistik /stiker menghitung pemakaian stiker yang sudah masuk koleksi", a
   const stats = await collector.stats();
   assert.equal(stats.uses, 3);
   assert.deepEqual(stats.top.map((t) => t.sha), [], "yang sudah diputuskan tidak tampil sebagai kandidat");
+});
+
+test("foto orang nyata ditolak kurasi & save_sticker, dan buangan owner permanen", async () => {
+  const { collector, library } = await freshStore();
+  await seed(collector, 1, { chat: GROUP_A });
+  await seed(collector, 2, { chat: GROUP_A });
+  await curator.runCuration({ glm: fakeGlm([{ decisions: [{ ...decision(1), subject: "orang_nyata" }, decision(2)], removals: [] }]), library });
+  assert.deepEqual((await library.listCollection()).map((s) => s.id), [id(2)]);
+  assert.equal((await library.findSticker(id(1))).status, "blocked");
+  await assert.rejects(library.keep(hex(1), { subject: "kartun", label: "x" }), /sticker_blocked/);
+  await library.remove(hex(2), { source: "owner", ban: true });
+  await assert.rejects(library.keep(hex(2), { subject: "kartun", label: "x" }), /sticker_blocked/);
+});
+
+test("stiker yang sama tidak bisa diklaim dua jalur sekaligus", async () => {
+  const { library } = await freshStore();
+  assert.equal(library.claimSend(hex(1), GROUP_A, { at: 1000 }), true);
+  assert.equal(library.claimSend(hex(1), GROUP_A, { at: 3000 }), false);
+  assert.equal(library.claimSend(hex(1), GROUP_A, { at: 62_000 }), true);
 });

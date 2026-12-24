@@ -32,6 +32,7 @@
     <button data-tab="stickers">Stiker</button>
     <button data-tab="memory">Memori</button>
     <button data-tab="jobs">Jadwal</button>
+    <button data-tab="dangling">Menggantung</button>
     <button data-tab="settings">Pengaturan</button>
   </nav>
 
@@ -95,6 +96,15 @@
 
     <section id="tab-jobs" class="tab">
       <div class="card"><h3>Job & reminder aktif</h3><table class="table" id="jobs"></table></div>
+    </section>
+
+    <section id="tab-dangling" class="tab">
+      <div class="card">
+        <h3>Pesan menggantung</h3>
+        <p class="muted" id="dangling-summary"></p>
+        <p class="muted">Pesan yang minta pendapat/saran/bertanya ke grup tapi tidak ditanggapi siapa pun dalam waktu wajar sesuai suhu grup (panas ±5 mnt, hangat ±10, dingin ±20). Mode <code>shadow</code>: Grad hanya mencatat apa yang <em>akan</em> ia kirim. Nilai tiap draf; ganti ke <code>live</code> di Pengaturan bila sudah pas.</p>
+        <table class="table" id="dangling"></table>
+      </div>
     </section>
 
     <section id="tab-settings" class="tab">

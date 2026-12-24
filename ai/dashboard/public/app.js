@@ -70,6 +70,7 @@ function activityText(entry) {
     case "dm_relay": return `Kirim ke DM peminta (${entry.texts} teks, ${entry.media} media)`;
     case "memory": return `Memori ${chatName(entry.chat)}: ${entry.mode}`;
     case "job": return `Job ${entry.id}: ${entry.action}`;
+    case "dangling": return `Pesan menggantung di ${chatName(entry.chat)} (${entry.level}): ${entry.outcome}${entry.reason ? ` · ${entry.reason}` : ""}${entry.mode === "shadow" ? " · shadow" : ""}`;
     default: return entry.type;
   }
 }
@@ -196,8 +197,22 @@ loaders.memory = async () => {
       <details><summary>Memori GLM</summary><pre class="memory">${esc(g.glm)}</pre></details>
       <details><summary>Konteks Jev</summary><pre class="memory">${esc(g.jev)}</pre></details>
     </div>`).join("") || `<div class="card muted">Belum ada grup.</div>`;
-  $("#people").innerHTML = `<tr><th>Nama</th><th>Nomor</th><th>Terakhir terlihat</th><th>Profil</th></tr>` + (data.people.map((p) => `<tr><td>${esc(p.name)}</td><td>${esc(p.phone)}</td><td>${esc(p.lastSeen || "-")}</td><td>${esc(p.profile || p.relation || "-")}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">Belum ada.</td></tr>`);
+  // Penilaian Grad ("cara menghadapi") per chat; owner bisa ubah/hapus (29 Nov).
+  const chatsOf = (p) => [...new Set([...(p.groups || []), ...p.approaches.map((a) => a.chat)])];
+  const approachCell = (p) => chatsOf(p).map((chat) => {
+    const found = p.approaches.find((a) => a.chat === chat);
+    const label = subjects.get(chat) || (chat.endsWith("@g.us") ? chat : "DM");
+    return `<div class="approach"><span class="muted">${esc(label)}${found?.byOwner ? " · ditulis owner" : ""}:</span> ${esc(found?.approach || "-")} <button class="ghost small" data-approach-phone="${esc(p.phone)}" data-approach-chat="${esc(chat)}" data-approach-text="${esc(found?.approach || "")}">Ubah</button></div>`;
+  }).join("") || "-";
+  $("#people").innerHTML = `<tr><th>Nama</th><th>Nomor</th><th>Terakhir terlihat</th><th>Profil</th><th>Penilaian Grad</th></tr>` + (data.people.map((p) => `<tr><td>${esc(p.name)}</td><td>${esc(p.phone)}</td><td>${esc(p.lastSeen || "-")}</td><td>${esc(p.profile || p.relation || "-")}</td><td>${approachCell(p)}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">Belum ada.</td></tr>`);
 };
+$("#people").addEventListener("click", (event) => {
+  const { approachPhone: phone, approachChat: chat, approachText: current } = event.target.dataset || {};
+  if (!phone || !chat) return;
+  const approach = prompt("Cara Grad menghadapi orang ini di chat ini (kosongkan = serahkan lagi ke Grad):", current || "");
+  if (approach === null) return;
+  act(event.target, () => api("/api/memory/approach", { phone, chat, approach }), approach.trim() ? "Penilaian disimpan (dikunci owner)" : "Penilaian dihapus").then(() => loaders.memory());
+});
 $("#memory-groups").addEventListener("click", (event) => {
   const groupId = event.target.dataset?.clear;
   if (!groupId) return;
@@ -216,6 +231,28 @@ $("#jobs").addEventListener("click", (event) => {
   const id = event.target.dataset?.cancel;
   if (!id || !confirm("Batalkan job ini?")) return;
   act(event.target, () => api("/api/jobs/cancel", { id }), "Job dibatalkan").then(() => loaders.jobs());
+});
+
+// ---------- pesan menggantung ----------
+const OUTCOME = { tanggapi: "akan ditanggapi", diam: "perencana: diam", skip: "dilewati", grad_langsung: "Grad menyela langsung" };
+loaders.dangling = async () => {
+  const { records, pending, mode } = await api("/api/dangling");
+  const rated = records.filter((r) => r.rating);
+  const good = rated.filter((r) => r.rating === "pas").length;
+  $("#dangling-summary").textContent = `Mode ${mode} · ${records.filter((r) => r.outcome === "tanggapi").length} draf, ${rated.length} dinilai (${good} pas) · ${pending.length} sedang ditunggu`;
+  $("#dangling").innerHTML = `<tr><th>Waktu</th><th>Grup · suhu</th><th>Pesan</th><th>Hasil</th><th>Draf / alasan</th><th>Nilai</th></tr>` + (records.map((r) => `<tr>
+    <td>${dateTime(r.at)}<div class="muted">tunggu ${esc(r.waitedMin)} mnt</div></td>
+    <td>${esc(chatName(r.chat))}<div class="muted">${esc(r.level)} (${esc(r.heat)} pesan/30 mnt)</div></td>
+    <td><b>${esc(r.sender)}</b>: ${esc((r.burst || []).join(" / ").slice(0, 400))}${r.others?.length ? `<div class="muted">sesudahnya: ${esc(r.others.join(" / ").slice(0, 200))}</div>` : ""}</td>
+    <td>${esc(OUTCOME[r.outcome] || r.outcome)}${r.verdict ? `<div class="muted">${esc(r.verdict.jenis)} · ${esc(r.verdict.status)}</div>` : ""}${r.reason ? `<div class="muted">${esc(r.reason)}</div>` : ""}${r.sent ? '<div class="pill ok">terkirim</div>' : ""}</td>
+    <td>${r.text || r.draft ? `«${esc(r.text || r.draft)}»` : ""}${r.verdict?.alasan ? `<div class="muted">${esc(r.verdict.alasan)}</div>` : ""}</td>
+    <td>${r.outcome === "tanggapi" || r.outcome === "diam" ? `<button class="small ${r.rating === "pas" ? "" : "ghost"}" data-rate="pas" data-id="${esc(r.id)}">pas</button> <button class="small ${r.rating === "tidak_pas" ? "danger" : "ghost"}" data-rate="tidak_pas" data-id="${esc(r.id)}">tidak pas</button>` : ""}</td>
+  </tr>`).join("") || `<tr><td colspan="6" class="muted">Belum ada catatan. Kandidat dinilai setelah batas tunggu tercapai.</td></tr>`);
+};
+$("#dangling").addEventListener("click", (event) => {
+  const { rate, id } = event.target.dataset || {};
+  if (!rate || !id) return;
+  act(event.target, () => api("/api/dangling/rate", { id, rating: rate }), "Penilaian disimpan").then(() => loaders.dangling());
 });
 
 // ---------- pengaturan ----------

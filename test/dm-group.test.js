@@ -46,6 +46,30 @@ function seedPeople() {
 }
 
 // ---------- tag orang ----------
+test("tag atas suruhan member non-owner dibatasi: orang yang sama sekali per 30 menit, diri sendiri bebas", async () => {
+  seedPeople();
+  mentions.setMentionJidResolver(async (groupId, phone) => `${phone}@lid`);
+  try {
+    const t0 = 1_000_000;
+    const first = await mentions.applyMentions(GROUP, "@Ani nih", { throttleFor: BUDI, now: t0 });
+    assert.deepEqual(first.mentions, [`${ANI}@lid`]);
+    const again = await mentions.applyMentions(GROUP, "@Ani nih lagi", { throttleFor: BUDI, now: t0 + 60_000 });
+    assert.deepEqual([again.text, again.mentions], ["Ani nih lagi", []], "tag kedua ke orang yang sama ditahan");
+    const other = await mentions.applyMentions(GROUP, "@Ani halo", { throttleFor: REHAN, now: t0 + 60_000 });
+    assert.equal(other.mentions.length, 1, "peminta lain punya jatah sendiri");
+    const later = await mentions.applyMentions(GROUP, "@Ani nih", { throttleFor: BUDI, now: t0 + mentions.TAG_THROTTLE_MS + 1 });
+    assert.equal(later.mentions.length, 1, "setelah 30 menit boleh lagi");
+    const self = await mentions.applyMentions(GROUP, "@Ani a", { throttleFor: ANI, now: t0 });
+    const self2 = await mentions.applyMentions(GROUP, "@Ani b", { throttleFor: ANI, now: t0 + 1 });
+    assert.equal(self.mentions.length + self2.mentions.length, 2, "men-tag peminta sendiri tidak dibatasi");
+    const owner = await mentions.applyMentions(GROUP, "@Ani x", { now: t0 });
+    const owner2 = await mentions.applyMentions(GROUP, "@Ani y", { now: t0 + 1 });
+    assert.equal(owner.mentions.length + owner2.mentions.length, 2, "tanpa throttleFor (owner) tidak dibatasi");
+  } finally {
+    mentions.setMentionJidResolver(null);
+  }
+});
+
 test("tag: @Nama jadi mention sungguhan (nama depan unik), @semua tidak pernah, maks 3, nimbrung tanpa tag", async () => {
   seedPeople();
   mentions.setMentionJidResolver(async (groupId, phone) => `${phone}@lid`);

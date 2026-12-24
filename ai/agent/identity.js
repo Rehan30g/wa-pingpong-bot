@@ -45,6 +45,8 @@ const CAPABILITIES = [
   ["audio", "mendengar voice note"],
   ["edit_media", "mengedit video/GIF/audio dan membuat stiker animasi"],
   ["dokumen", "membaca dan membuat PDF, Word, slide, Excel"],
+  ["polling", "membuat polling WA sungguhan, merekap hasilnya, dan ikut memilih kalau diminta"],
+  ["tombol", "mengirim pesan bertombol (balas cepat, list pilihan, buka link, salin teks) — fitur eksperimental"],
 ];
 
 /**

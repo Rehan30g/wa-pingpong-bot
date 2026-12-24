@@ -155,7 +155,7 @@ test("/stiker menampilkan kandidat untuk owner dan menolak non-owner; /s tetap c
   const sock = makeSock();
   bot.setSock(sock);
   await bot.dispatchInboundMessage(textMsg({ from: PLAYER, text: "/stiker" }), { sock });
-  assert.match(sock.sent.at(-1).text, /Hanya owner/);
+  assert.ok(sock.sent.some((item) => item.react?.text === "⛔"));
 
   await bot.dispatchInboundMessage(textMsg({ from: OWNER, text: "/stiker" }), { sock });
   const status = sock.sent.at(-1).text;

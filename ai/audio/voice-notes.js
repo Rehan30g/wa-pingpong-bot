@@ -19,9 +19,10 @@ function remember(id, value) {
  * @param {object} args.audioMessage audioMessage Baileys
  * @param {string} [args.messageId] id pesan WA (cache; voice note yang di-reply tidak didengar ulang)
  * @param {Function} args.download async () => Buffer
+ * @param {string} [args.kind] "sticker" = suara yang menempel di stiker (teks tanpa durasi)
  * @param {object} [args.context] { botName, participants, recent }
  */
-async function processVoiceNote({ audioMessage, messageId, download, context = {}, deps = {} }) {
+async function processVoiceNote({ audioMessage, messageId, download, context = {}, deps = {}, kind }) {
   if (!audioMessage) return null;
   if (messageId && cache.has(messageId)) return cache.get(messageId);
   const cfg = ears.audioConfig();
@@ -29,22 +30,28 @@ async function processVoiceNote({ audioMessage, messageId, download, context = {
   const ptt = audioMessage.ptt !== false;
   const declared = Number(audioMessage.fileLength?.low ?? audioMessage.fileLength) || 0;
   if (declared > cfg.maxBytes) {
-    return { text: `[${ptt ? "voice note" : "audio"} ${ears.formatDuration(seconds)}, terlalu besar untuk didengar]`, audio: null };
+    return { text: kind === "sticker" ? "[stiker bersuara, suaranya terlalu besar untuk didengar]" : `[${ptt ? "voice note" : "audio"} ${ears.formatDuration(seconds)}, terlalu besar untuk didengar]`, audio: null };
   }
 
   let mp3 = null;
   let transcript = null;
+  // Waktu per tahap (ms) ke log: tanpa ini lambatnya voice note tidak bisa dilacak ke unduh, ffmpeg, atau model.
+  const timing = { start: Date.now() };
   try {
     const raw = await download();
     if (!raw?.length) throw new Error("audio_download_empty");
+    timing.downloaded = Date.now();
     mp3 = await (deps.toMp3 || ears.toMp3)(raw, { maxSec: cfg.maxSec });
-    transcript = await (deps.transcribe || ears.transcribe)({ mp3, ...context });
+    timing.converted = Date.now();
+    transcript = await (deps.transcribe || ears.transcribe)({ mp3, ...context, kind });
+    timing.transcribed = Date.now();
     usageTracker.recordAudio({ cost: transcript.cost || 0 });
+    console.log(`[AUDIO] ${kind === "sticker" ? "suara stiker" : "voice note"} ${seconds}s: unduh=${timing.downloaded - timing.start}ms ffmpeg=${timing.converted - timing.downloaded}ms model=${timing.transcribed - timing.converted}ms (${String(transcript.model || "?").split("/").pop()})`);
   } catch (error) {
     console.warn("[AUDIO] Voice note gagal diproses:", String(error.message || error).slice(0, 160));
   }
   const result = {
-    text: ears.voiceNoteText(transcript, { seconds, ptt, truncated: seconds > cfg.maxSec }),
+    text: kind === "sticker" ? ears.stickerSoundText(transcript) : ears.voiceNoteText(transcript, { seconds, ptt, truncated: seconds > cfg.maxSec }),
     audio: mp3 ? { mp3, seconds } : null,
     transcript,
   };

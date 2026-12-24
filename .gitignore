@@ -35,3 +35,18 @@ data/workspace/
 data/bench/
 data/logs/
 auth.backup-*/
+
+data/dangling-log.jsonl
+data/chat-history.json
+data/chat-history.json.tmp
+data/polls.json
+data/polls.json.tmp
+
+# Semua data runtime & salinan cadangan (24 Des 2026): jangan pernah masuk repo publik.
+/data/
+.env.*
+!.env.example
+*.bak
+*.bak-*
+*.bak.*
+*.lama.*

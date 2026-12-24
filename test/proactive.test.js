@@ -35,7 +35,7 @@ const args = (sock, text, extra = {}) => ({
   message: { key: { id: `p${++counter}`, remoteJid: GROUP } },
   groupId: GROUP,
   senderId: "628222333444",
-  senderName: "Kevin",
+  senderName: "Galih",
   text,
   explicitMention: false,
   replyToBot: false,
@@ -45,7 +45,7 @@ const args = (sock, text, extra = {}) => ({
 
 // Grup "ramai": syarat nimbrung sosial sejak 27 Sep (≥4 pesan manusia dari ≥2 orang, 10 menit).
 function liven(groupId = GROUP) {
-  for (const [name, id, text] of [["Kevin", "628777", "eh tadi seru banget"], ["Rehan", "628111", "iya wkwk"], ["Kevin", "628777", "besok lagi yuk"], ["Rehan", "628111", "gas"]]) {
+  for (const [name, id, text] of [["Galih", "628777", "eh tadi seru banget"], ["Rehan", "628111", "iya wkwk"], ["Galih", "628777", "besok lagi yuk"], ["Rehan", "628111", "gas"]]) {
     groupAgent.remember(groupId, { sender: name, senderId: id, text });
   }
 }
@@ -194,7 +194,7 @@ test("nimbrung sosial boleh memakai stiker koleksi", async () => {
   process.env.STICKER_DIR = require("node:path").join(require("node:os").tmpdir(), `grad-proactive-st-${Date.now()}`);
   const buffer = await sharp({ create: { width: 32, height: 32, channels: 4, background: { r: 250, g: 200, b: 0, alpha: 1 } } }).webp().toBuffer();
   const sha = Buffer.alloc(32, 5);
-  await getStickerCollector().observe({ chatId: GROUP, senderName: "Kevin", sticker: { fileSha256: sha }, download: async () => buffer });
+  await getStickerCollector().observe({ chatId: GROUP, senderName: "Galih", sticker: { fileSha256: sha }, download: async () => buffer });
   await getStickerLibrary().keep(sha.toString("hex"), { label: "ngakak", moods: ["laugh"], when_to_use: "lucu", planned_frequency: "sering", scope: "global", reason: "tes" });
   const mock = await createMockOpenRouter({
     decision: { choice: "ignore", confidence: 0.7 },

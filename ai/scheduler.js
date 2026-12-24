@@ -190,6 +190,50 @@ function setChatTaskRunner(fn) {
   chatTaskRunner = typeof fn === "function" ? fn : null;
 }
 
+// Konteks untuk pre-flight (riwayat terbaru + memori chat + loop aktif), dipasang
+// group-agent supaya scheduler tidak bergantung langsung pada modul AI.
+let preflightContextProvider = null;
+function setPreflightContext(fn) {
+  const previous = preflightContextProvider;
+  preflightContextProvider = typeof fn === "function" ? fn : null;
+  return previous;
+}
+
+const BUSY_WAIT_MAX_MS = 15 * MINUTE;
+const MAX_DEFERRALS = 2;
+
+// Tandai kejadian ini sudah terkirim (disimpan segera) supaya crash setelah kirim
+// tidak membuat pengingat yang sama terkirim dua kali saat job diklaim ulang.
+function markFired(jobId, fireAt) {
+  const job = getStore().jobs.find((item) => item.id === jobId);
+  if (!job) return;
+  job.payload = { ...(job.payload || {}), sent_for: fireAt };
+  saveLegacy();
+}
+
+/**
+ * Pre-flight (owner 27 Nov): sebelum jadwal dikirim, perencana melihat situasi chat.
+ * null = kirim seperti biasa (perencana mati/gagal → perilaku lama, pengingat tidak hilang).
+ */
+async function preflightVerdict(job, at) {
+  const planner = require("./agent/planner");
+  if (!planner.config().enabled) return null;
+  const { chatId, isDm } = job.payload || {};
+  let ctx = {};
+  try {
+    ctx = preflightContextProvider ? (await preflightContextProvider({ chatId, isDm, since: job.created_at })) || {} : {};
+  } catch {}
+  if (ctx.busy && (job.payload?.busy_wait_ms || 0) < BUSY_WAIT_MAX_MS) return { keputusan: "sibuk" };
+  return planner.preflight({ at, job, contextLines: ctx.lines || [], memory: ctx.memory || "" });
+}
+
+function recordPreflight(job, verdict) {
+  try {
+    require("./observability/activity").record("job", { id: job.id, action: `preflight:${verdict.keputusan}`, reason: String(verdict.alasan || "").slice(0, 200) });
+  } catch {}
+  console.log(`[JADWAL] ${job.id} preflight=${verdict.keputusan}${verdict.alasan ? ` alasan=${String(verdict.alasan).slice(0, 160)}` : ""}`);
+}
+
 async function runChatJob(job, { sock, at }) {
   const { chatId, isDm, text } = job.payload || {};
   if (!chatId) return { ...job, status: "invalid" };
@@ -199,18 +243,43 @@ async function runChatJob(job, { sock, at }) {
     const phone = memoryStore.normalizePhone(chatId);
     if (!memoryStore.canDirectMessage(phone)) return { ...job, status: "blocked" };
   }
+  if (job.payload?.sent_for === job.fire_at) return { ...job, status: "already_sent" };
+
+  const verdict = await preflightVerdict(job, at);
+  if (verdict) recordPreflight(job, verdict);
+  const decision = verdict?.keputusan || "kirim";
+  if (decision === "sibuk") {
+    return { ...job, status: "busy", reschedule_at: at + 2 * MINUTE, payload_patch: { busy_wait_ms: (job.payload?.busy_wait_ms || 0) + 2 * MINUTE } };
+  }
+  if (decision === "tunda" && (job.payload?.deferrals || 0) < MAX_DEFERRALS) {
+    return { ...job, status: "deferred", reschedule_at: at + verdict.tundaMenit * MINUTE, payload_patch: { deferrals: (job.payload?.deferrals || 0) + 1 }, reason: verdict.alasan };
+  }
+  if (decision === "batal") return { ...job, status: "cancelled", cancel: true, reason: verdict.alasan };
+  if (decision === "diam") return { ...job, status: "skipped", reason: verdict.alasan };
+
+  const groupAgent = require("./group-agent");
+  const historyKey = isDm ? `dm:${memoryStore.normalizePhone(chatId)}` : chatId;
+  if (decision === "tanya" && verdict.teks) {
+    const sent = await groupAgent.sendTagged(sock, chatId, verdict.teks);
+    markFired(job.id, job.fire_at);
+    groupAgent.remember(historyKey, { sender: groupAgent.config().botName, senderId: "BOT", text: verdict.teks, isBot: true, messageKey: sent?.key, messageRef: sent });
+    return { ...job, status: "asked", reason: verdict.alasan };
+  }
+  // Penanda ⏰ ditambahkan kode; perencana kadang ikut menuliskannya.
+  const adjusted = decision === "sesuaikan" && verdict.teks ? verdict.teks.replace(/^(?:⏰\s*)+/u, "").trim() || null : null;
   if (job.type === "chat_task") {
     if (!chatTaskRunner) throw new Error("chat_task_runner_unavailable");
-    const result = await chatTaskRunner({ sock, chatId, isDm, prompt: text, at });
+    const result = await chatTaskRunner({ sock, chatId, isDm, prompt: adjusted || text, at });
+    if (result?.sent) markFired(job.id, job.fire_at);
     return { ...job, status: result?.sent ? "sent" : "empty" };
   }
-  const message = `⏰ ${text}`;
-  const sent = await sock.sendMessage(chatId, { text: message });
-  const groupAgent = require("./group-agent");
-  groupAgent.remember(isDm ? `dm:${memoryStore.normalizePhone(chatId)}` : chatId, {
+  const message = `⏰ ${adjusted || text}`;
+  const sent = await groupAgent.sendTagged(sock, chatId, message);
+  markFired(job.id, job.fire_at);
+  groupAgent.remember(historyKey, {
     sender: groupAgent.config().botName, senderId: "BOT", text: message, isBot: true, messageKey: sent?.key, messageRef: sent,
   });
-  return { ...job, status: "sent" };
+  return { ...job, status: adjusted ? "adjusted" : "sent" };
 }
 
 async function legacyRunJob(job, { sock, at = Date.now() } = {}) {
@@ -272,10 +341,30 @@ async function legacyRunDueJobsOnce({ sock, at }) {
   for (const job of due) {
     const { claimed_at, claimed_by, ...clean } = job;
     try {
-      results.push(await legacyRunJob(clean, { sock, at }));
+      const result = await legacyRunJob(clean, { sock, at });
+      results.push(result);
+      // Pre-flight: tunda/sibuk = job yang sama dijalankan lagi nanti; batal = hapus
+      // (termasuk jadwal berulang).
+      if (Number.isFinite(result?.reschedule_at)) {
+        delete job.claimed_at;
+        delete job.claimed_by;
+        job.fire_at = result.reschedule_at;
+        job.attempts = 0;
+        job.payload = { ...(job.payload || {}), ...(result.payload_patch || {}) };
+        saveLegacy();
+        continue;
+      }
+      if (result?.cancel) {
+        s.jobs = s.jobs.filter((item) => item.id !== job.id);
+        saveLegacy();
+        continue;
+      }
       // Jadwal berulang (M3) maju ke kejadian berikutnya, bukan dihapus.
       const next = clean.payload?.recurrence ? require("./agent/schedules").nextOccurrence(clean.payload.recurrence, Math.max(at, clean.fire_at)) : null;
       if (next) {
+        // Kejadian baru: hitungan tunda/tunggu dan tanda terkirim mulai dari nol.
+        const { deferrals, busy_wait_ms, sent_for, ...payload } = job.payload || {};
+        job.payload = payload;
         delete job.claimed_at;
         delete job.claimed_by;
         job.fire_at = next;
@@ -563,6 +652,7 @@ function tick(opts) {
 module.exports = {
   agentConfig,
   setChatTaskRunner,
+  setPreflightContext,
   canProactivelyMessage,
   cancelJob,
   clearJobs,
