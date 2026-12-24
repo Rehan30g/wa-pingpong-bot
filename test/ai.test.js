@@ -15,11 +15,11 @@ test("compact grup mengulang JSON model yang rusak tanpa menghapus konteks lama"
   let calls = 0;
   const glmClient = { chatCompletion: async () => {
     calls++;
-    return { text: calls === 1 ? '{"glm_memory":"terpotong' : JSON.stringify({ glm_memory: "Fakta terverifikasi", jev_context: "Topik fakta", people: [], relationships: [] }) };
+    return { text: calls === 1 ? '{"glm_memory":"terpotong' : JSON.stringify({ ops: [{ op: "add", id: 0, kind: "fakta", text: "Fakta terverifikasi" }], jev_context: "Topik fakta", people: [], relationships: [] }) };
   } };
   assert.equal(await agent.compactGroupMemory(groupId, { glmClient }), true);
   assert.equal(calls, 2);
-  assert.equal(memoryStore.getGroupMemory(groupId).glm, "Fakta terverifikasi");
+  assert.equal(memoryStore.getGroupMemory(groupId).glm, "- (fakta) Fakta terverifikasi");
   assert.notEqual(prior, memoryStore.getGroupMemory(groupId).glm);
   agent.resetGroupContext(groupId);
 });
@@ -48,7 +48,7 @@ test("reset saat compact berjalan menolak hasil model lama termasuk profil dan r
   let called;
   const entered = new Promise((resolve) => { called = resolve; });
   const resultReady = new Promise((resolve) => { release = resolve; });
-  const compacting = agent.compactGroupMemory(groupId, { glmClient: { chatCompletion: async () => { called(); await resultReady; return { text: JSON.stringify({ glm_memory: "memori basi", jev_context: "konteks basi", people: [{ phone, name: "R", profile: "profil basi", relation: "relasi basi" }], relationships: [{ a: phone, b: other, summary: "hubungan basi" }] }) }; } } });
+  const compacting = agent.compactGroupMemory(groupId, { glmClient: { chatCompletion: async () => { called(); await resultReady; return { text: JSON.stringify({ ops: [{ op: "add", id: 0, kind: "fakta", text: "memori basi" }], jev_context: "konteks basi", people: [{ phone, name: "R", profile: "profil basi", relation: "relasi basi" }], relationships: [{ a: phone, b: other, summary: "hubungan basi" }] }) }; } } });
   await entered;
   agent.resetGroupContext(groupId);
   release();
@@ -256,8 +256,8 @@ test("buildChatMessages melampirkan gambar dan frame video, tanpa video data URL
     media: { type: "image", dataUrl: "data:image/jpeg;base64,QUJD" },
   });
   assert.ok(Array.isArray(withImage[1].content), "konten harus multipart saat ada gambar");
-  assert.equal(withImage[1].content[1].type, "image_url");
-  assert.equal(withImage[1].content[1].image_url.url, "data:image/jpeg;base64,QUJD");
+  assert.equal(withImage[1].content.at(-1).type, "image_url");
+  assert.equal(withImage[1].content.at(-1).image_url.url, "data:image/jpeg;base64,QUJD");
 
   const withVideo = agent.buildChatMessages({
     groupId: "vid",
@@ -273,8 +273,8 @@ test("buildChatMessages melampirkan gambar dan frame video, tanpa video data URL
     quotedText: "",
     media: { type: "video", frameDataUrl: "data:image/jpeg;base64,QUJD" },
   });
-  assert.equal(withFrame[1].content[1].type, "image_url");
-  assert.equal(withFrame[1].content[1].image_url.url, "data:image/jpeg;base64,QUJD");
+  assert.equal(withFrame[1].content.at(-1).type, "image_url");
+  assert.equal(withFrame[1].content.at(-1).image_url.url, "data:image/jpeg;base64,QUJD");
 
   const plain = agent.buildChatMessages({
     groupId: "img",
@@ -367,7 +367,7 @@ test("processGroupMessage mengirim media ke GLM dan sinyal ke Jev", async () => 
     );
     const content = mock.state.chatCalls[0].messages.at(-1).content;
     assert.ok(Array.isArray(content), "request GLM harus membawa gambar");
-    assert.equal(content[1].type, "image_url");
+    assert.equal(content.at(-1).type, "image_url");
   }, false);
 });
 
@@ -392,7 +392,7 @@ test("processGroupMessage mengirim frame video sebagai image_url ke GLM", async 
     assert.equal(decisionState.has_video, true);
     const content = mock.state.chatCalls[0].messages.at(-1).content;
     assert.ok(Array.isArray(content), "request GLM harus membawa frame video");
-    assert.equal(content[1].type, "image_url");
+    assert.equal(content.at(-1).type, "image_url");
   }, false);
 });
 
@@ -635,7 +635,7 @@ test("clear membatalkan evaluasi aktif dan antrean lama", async () => {
 
     assert.equal(r1.action, "superseded");
     assert.equal(r2.action, "superseded");
-    assert.equal(sock.sent.length, 0, "evaluasi dari konteks sebelum clear tidak boleh membalas");
+    assert.equal(sock.sent.filter((item) => !item.react).length, 0, "evaluasi dari konteks sebelum clear tidak boleh membalas (reaction 👀 antrean tidak dihitung)");
     assert.equal(mock.state.chatCalls.length, 0, "GLM tidak boleh dijalankan untuk konteks yang sudah dihapus");
   });
 });
@@ -803,9 +803,56 @@ test("pesan dalam jendela debounce yang sama digabung (superseded)", async () =>
     assert.equal(r1.action, "superseded");
     assert.equal(r2.action, "reply");
     assert.equal(sock.sent.length, 1);
-    assert.deepEqual(sock.reads, ["m2"]);
+    assert.deepEqual([...sock.reads].sort(), ["m1", "m2"], "yang digabung pun ditandai dibaca");
     assert.equal(mock.state.decisions.length, 1);
   }, false);
+});
+
+test("pesan ke Grad yang antre di belakang evaluasi berjalan langsung dibaca + di-react 👀", async () => {
+  await withMockAiServer(async (mock) => {
+    const sock = makeAiSock();
+    const base = { sock, groupId: "queue@g.us", senderId: "+6281111", senderName: "Ani", replyToBot: false, quotedText: "" };
+    const p1 = agent.processGroupMessage({ ...base, message: aiMessage("m1"), text: "pertanyaan satu", explicitMention: false });
+    await sleep(150); // evaluasi m1 berjalan (menunggu Jev)
+    const p2 = agent.processGroupMessage({ ...base, message: aiMessage("m2"), text: "@Grad tolong yang ini", explicitMention: true });
+    await sleep(50);
+    // Sebelum antrean jalan: sudah dicentang biru dan di-react.
+    assert.ok(sock.reads.includes("m2"), "pesan yang antre langsung ditandai dibaca");
+    const ack = sock.sent.find((item) => item.react?.key?.id === "m2");
+    assert.equal(ack?.react?.text, "👀");
+    mock.releaseFirstDecision();
+    await Promise.all([p1, p2]);
+    // Pesan biasa (tanpa tag) tidak mendapat reaction antrean.
+    assert.ok(!sock.sent.some((item) => item.react?.key?.id === "m1" && item.react?.text === "👀"));
+  });
+});
+
+test("tag/reply ke Grad memakai debounce pendek; pesan biasa tetap jeda penuh", async () => {
+  const oldDirect = process.env.AI_DEBOUNCE_DIRECT_MS;
+  try {
+    await withMockAiServer(async () => {
+      process.env.AI_DEBOUNCE_MS = "500";
+      process.env.AI_DEBOUNCE_DIRECT_MS = "20";
+      const sock = makeAiSock();
+      const run = async (id, groupId, explicitMention, replyToBot) => {
+        const started = Date.now();
+        await agent.processGroupMessage({
+          sock, message: aiMessage(id), groupId, senderId: "+6281111", senderName: "Ani",
+          text: "halo", explicitMention, replyToBot, quotedText: "",
+        });
+        return Date.now() - started;
+      };
+      // Waktu total = debounce + evaluasi mock; yang dibandingkan hanya apakah jeda 500 ms terpakai.
+      const tagged = await run("d1", "direct1@g.us", true, false);
+      const replied = await run("d2", "direct2@g.us", false, true);
+      const plain = await run("d3", "direct3@g.us", false, false);
+      assert.ok(tagged < plain - 300, `tag lebih cepat dari pesan biasa (${tagged} vs ${plain})`);
+      assert.ok(replied < plain - 300, `reply ke Grad lebih cepat dari pesan biasa (${replied} vs ${plain})`);
+    }, false);
+  } finally {
+    if (oldDirect === undefined) delete process.env.AI_DEBOUNCE_DIRECT_MS;
+    else process.env.AI_DEBOUNCE_DIRECT_MS = oldDirect;
+  }
 });
 
 test("evaluasi antrean yang basi (ada pesan lebih baru) dilewati", async () => {
@@ -856,11 +903,9 @@ test("evaluasi antrean yang basi (ada pesan lebih baru) dilewati", async () => {
     assert.equal(r2.action, "superseded", "evaluasi basi dilewati, pesan terbaru mewakili");
     assert.equal(r3.action, "reply");
     assert.equal(sock.sent.length, 2);
-    assert.deepEqual(
-      [...sock.reads].sort(),
-      ["m1", "m3"],
-      "pesan basi tidak ditandai terbaca karena Jev tidak meresponsnya",
-    );
+    // 28 Nov (owner: "keterima → kebaca lama"): centang biru dikirim begitu jeda tunggu
+    // pesan itu habis, jadi m2 terbaca walau evaluasinya kemudian dilewati karena basi.
+    assert.deepEqual([...sock.reads].sort(), ["m1", "m2", "m3"]);
     assert.equal(mock.state.decisions.length, 2);
   });
 });
@@ -882,6 +927,29 @@ test("[[lanjut]] memecah obrolan jadi beberapa bubble; jawaban berdaftar tetap s
   });
 });
 
+test("chatBubbles: balasan satu paragraf dipecah seperti orang ngetik beruntun", () => {
+  const { chatBubbles } = require("../ai/humanize");
+  const previous = process.env.AI_AUTO_BUBBLES;
+  delete process.env.AI_AUTO_BUBBLES;
+  try {
+    assert.deepEqual(chatBubbles("belum, kenapa emang?"), ["belum", "kenapa emang?"]);
+    assert.deepEqual(chatBubbles("Maya bener. Sydney cuma kota terbesarnya."), ["Maya bener.", "Sydney cuma kota terbesarnya."]);
+    assert.deepEqual(chatBubbles("satu. dua dua. tiga tiga. empat empat."), ["satu. dua dua.", "tiga tiga.", "empat empat."], "pecahan 1 kata digabung");
+    assert.deepEqual(chatBubbles("a a. b b. c c. d d."), ["a a.", "b b.", "c c. d d."], "maks 3 bubble");
+    // Yang tidak dipecah: jawaban satu kata, koma tanpa isi di kanan, angka bertitik, link, daftar.
+    assert.deepEqual(chatBubbles("iya"), ["iya"]);
+    assert.deepEqual(chatBubbles("lagi rebahan sih, kenapa"), ["lagi rebahan sih, kenapa"]);
+    assert.deepEqual(chatBubbles("Harga emas Rp2.501.000 per gram."), ["Harga emas Rp2.501.000 per gram."]);
+    assert.deepEqual(chatBubbles("cek di https://a.com. udah"), ["cek di https://a.com. udah"]);
+    assert.deepEqual(chatBubbles("pilihan:\n• A\n• B"), ["pilihan:\n• A\n• B"]);
+    process.env.AI_AUTO_BUBBLES = "false";
+    assert.deepEqual(chatBubbles("belum, kenapa emang?"), ["belum, kenapa emang?"]);
+  } finally {
+    if (previous === undefined) delete process.env.AI_AUTO_BUBBLES;
+    else process.env.AI_AUTO_BUBBLES = previous;
+  }
+});
+
 test("rem humor: setelah beberapa balasan bercanda, prompt meminta jawaban lurus", async () => {
   const { humorBrake, recentJokeCount } = require("../ai/agent/persona");
   const bot = (text) => ({ is_bot: true, text });
@@ -889,7 +957,7 @@ test("rem humor: setelah beberapa balasan bercanda, prompt meminta jawaban lurus
   assert.equal(humorBrake(calm), "");
   const jokey = [bot("kok dramatis wkwk"), bot("kayak drama korea haha"), bot("siap 😂")];
   assert.deepEqual(recentJokeCount(jokey), { jokes: 3, total: 3 });
-  assert.match(humorBrake(jokey), /3 dari 3 balasan terakhirmu sudah bercanda; kali ini kurangi 'wkwk', emoji tawa, dan roasting, tapi tetap hangat dan playful/);
+  assert.match(humorBrake(jokey), /3 dari 3 balasan terakhirmu sudah bercanda; kali ini jawab datar dan biasa aja/);
   assert.equal(humorBrake([bot("wkwk iya"), bot("siap")]), "", "sesekali bercanda itu wajar");
   // Ekspresi yang sama berulang (mis. 😑 dari riwayat sendiri) dilarang dulu.
   assert.match(humorBrake([bot("jir 😑 yaudah"), bot("oke"), bot("serius? 😑")]), /berulang kali memakai 😑; JANGAN pakai itu/);
@@ -898,8 +966,8 @@ test("rem humor: setelah beberapa balasan bercanda, prompt meminta jawaban lurus
     const sock = makeAiSock();
     for (const text of ["kenapa emangnya, kok dramatis wkwk", "bantuan macem apa nih, kayak drama korea wkwk", "hah? wkwk"]) agent.remember("brake@g.us", { sender: "Grad", senderId: "BOT", text, isBot: true });
     await agent.processGroupMessage({ ...dialogueArgs(sock, "brake@g.us", "B-bantu AKU", "k1"), explicitMention: true });
-    assert.match(JSON.stringify(mock.state.chat[0].messages), /tetap hangat dan playful/);
-    assert.match(JSON.stringify(mock.state.chat[0].messages[0]), /HARGA DIRI/);
+    assert.match(JSON.stringify(mock.state.chat[0].messages), /jawab datar dan biasa aja/);
+    assert.match(JSON.stringify(mock.state.chat[0].messages[0]), /BACA NADA DULU/);
   });
 });
 
@@ -916,4 +984,34 @@ test("penanda karangan [[react:👍]] di teks jadi reaction sungguhan dan tidak 
     await agent.processGroupMessage({ ...dialogueArgs(sock, "mk2@g.us", "grad cek ya", "r2"), explicitMention: true });
     assert.deepEqual(sock.sent.map((item) => item.text), ["siap", "nanti aku kabarin"]);
   });
+});
+
+test("tag kosong: pesan sebelumnya dari pengirim yang sama ditunjuk, bukan ditanya 'kenapa'", () => {
+  agent.resetHistories();
+  agent.remember("grup-tag", { sender: "Bimo", senderId: "6281", text: "hadiah 200k itu dari mana ya hitungnya" });
+  agent.remember("grup-tag", { sender: "Tan", senderId: "6282", text: "wkwk" });
+  agent.remember("grup-tag", { sender: "Bimo", senderId: "6281", text: "@Grad" });
+  const messages = agent.buildChatMessages({
+    groupId: "grup-tag",
+    latestMessage: { sender: "Bimo", sender_id: "6281", text: "@Grad" },
+    quotedText: "",
+  });
+  assert.match(messages[1].content, /HANYA tag\/panggilan tanpa isi/);
+  assert.match(messages[1].content, /hadiah 200k itu dari mana/);
+  assert.doesNotMatch(messages[1].content.split("HANYA tag")[1] || "", /wkwk/);
+
+  const normal = agent.buildChatMessages({ groupId: "grup-tag", latestMessage: { sender: "Bimo", sender_id: "6281", text: "@Grad hitungin dong" }, quotedText: "" });
+  assert.doesNotMatch(normal[1].content, /HANYA tag\/panggilan/);
+});
+
+test("compact gagal: pesan lama ditahan, tidak dibuang di batas 24", async () => {
+  const groupId = "compact-hold-test@g.us";
+  agent.resetGroupContext(groupId);
+  for (let i = 0; i < 20; i += 1) agent.remember(groupId, { sender: "Budi", senderId: "6281", text: `pesan ${i}` });
+  const broken = { chatCompletion: async () => ({ text: '{"glm_memory":"terpotong' }) };
+  await assert.rejects(agent.compactGroupMemory(groupId, { glmClient: broken }), /compact_output_invalid/);
+  for (let i = 20; i < 50; i += 1) agent.remember(groupId, { sender: "Budi", senderId: "6281", text: `pesan ${i}` });
+  const messages = agent.buildChatMessages({ groupId, latestMessage: { sender: "Budi", sender_id: "6281", text: "cek" }, quotedText: "" });
+  assert.match(messages[1].content, /pesan 0\b/);
+  agent.resetGroupContext(groupId);
 });

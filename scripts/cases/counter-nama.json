@@ -1,0 +1,5 @@
+[
+  "\\b(kenapa|knp|knpa|kenpa|napa|ngapa|mengapa|kok)\\b[^\\n]{0,20}\\bnama\\s?(mu|kamu|lu|lo|ko|kau|nya|dia|situ)\\b",
+  "\\b(kenapa|knp|knpa|kenpa|napa|ngapa|mengapa|kok)\\s+(kamu|lu|lo|ko|kau|dia)\\s+(di\\s?)?nama(in|nya)?\\b",
+  "\\bnama\\s?(mu|kamu|lu|lo|ko|kau|nya|dia|situ)\\b[^\\n]{0,20}\\b(kenapa|knp|napa|ngapa|kok)\\b"
+]

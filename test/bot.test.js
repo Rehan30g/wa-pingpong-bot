@@ -25,7 +25,7 @@ function makeSock({ participants = [] } = {}) {
     sent,
     reads,
     sendMessage: async (jid, content) => {
-      sent.push({ jid, text: content.text });
+      sent.push({ jid, text: content.text, ...(content.react ? { react: content.react } : {}) });
       return { key: { id: "x" } };
     },
     readMessages: async (keys) => reads.push(...keys),
@@ -155,7 +155,7 @@ test("/allow oleh bukan owner ditolak", async () => {
   const sock = makeSock();
   bot.setSock(sock);
   await bot.handleMessage(msg({ text: "/allow" }));
-  assert.match(last(sock).text, /Hanya owner/);
+  assert.ok(sock.sent.some((item) => item.jid === GROUP && item.react?.text === "⛔") && !sock.sent.some((item) => item.jid === GROUP && /Hanya owner/.test(item.text || "")));
   assert.deepEqual(bot.getData().allowedGroups, []);
 });
 
@@ -173,7 +173,8 @@ test("/allow oleh owner di grup mengaktifkan bot", async () => {
   bot.setSock(sock);
   await bot.handleMessage(msg({ from: OWNER, text: "/allow" }));
   assert.ok(bot.getData().allowedGroups.includes(GROUP));
-  assert.match(last(sock).text, /AKTIF/);
+  assert.equal(sock.sent.length, 1, "cukup reaction, tanpa pesan");
+  assert.equal(last(sock).react.text, "✅");
   assert.ok(JSON.parse(fs.readFileSync(process.env.BOT_DATA_FILE, "utf8")).allowedGroups.includes(GROUP));
 });
 
@@ -191,7 +192,8 @@ test("/deny oleh owner menonaktifkan grup", async () => {
   bot.setSock(sock);
   await bot.handleMessage(msg({ from: OWNER, text: "/deny" }));
   assert.ok(!bot.getData().allowedGroups.includes(GROUP));
-  assert.match(last(sock).text, /NONAKTIF/);
+  assert.equal(sock.sent.length, 1, "cukup reaction, tanpa pesan");
+  assert.equal(last(sock).react.text, "🔴");
 });
 
 test("ping tanpa game dibalas pong", async () => {
@@ -202,15 +204,14 @@ test("ping tanpa game dibalas pong", async () => {
   assert.match(last(sock).text, /pong/);
 });
 
-test("/start memulai game, pong memukul, rally bertambah", async () => {
+test("pong memukul, rally bertambah", async () => {
   const origRandom = Math.random;
   Math.random = () => 0.01; // selalu sukses
   try {
     reset(OWNER, [GROUP]);
     const sock = makeSock();
     bot.setSock(sock);
-    await bot.handleMessage(msg({ from: OWNER, text: "/start" }));
-    assert.match(last(sock).text, /DIMULAI/);
+    bot.games.set(GROUP, { ball: 0, rally: 0, active: true, scores: {} });
     await bot.handleMessage(msg({ text: "pong", pushName: "Andi" }));
     assert.match(last(sock).text, /rally ke-1 oleh Andi/);
     await bot.handleMessage(msg({ text: "pong", pushName: "Andi" }));
@@ -221,13 +222,15 @@ test("/start memulai game, pong memukul, rally bertambah", async () => {
   }
 });
 
-test("/start saat game berjalan -> peringatan", async () => {
+test("/start di grup cukup reaction ✅, tanpa pesan dan tanpa memulai game", async () => {
   reset(OWNER, [GROUP]);
-  bot.games.set(GROUP, { ball: 0, rally: 1, scores: {} });
   const sock = makeSock();
   bot.setSock(sock);
-  await bot.handleMessage(msg({ text: "/start" }));
-  assert.match(last(sock).text, /masih berjalan/);
+  const message = msg({ text: "/start" });
+  await bot.handleMessage(message);
+  assert.equal(sock.sent.length, 1);
+  assert.deepEqual(last(sock).react, { text: "✅", key: message.key });
+  assert.equal(bot.games.has(GROUP), false);
 });
 
 test("rally > 2 dengan random < 0.25 -> bola lewat, skor bertambah", async () => {
@@ -317,7 +320,7 @@ test("/reboot oleh bukan owner ditolak", async () => {
   let rebooted = false;
   bot.setReboot(() => { rebooted = true; });
   await bot.handleMessage(msg({ from: PLAYER, text: "/reboot" }));
-  assert.match(last(sock).text, /Hanya owner/);
+  assert.ok(sock.sent.some((item) => item.jid === GROUP && item.react?.text === "⛔") && !sock.sent.some((item) => item.jid === GROUP && /Hanya owner/.test(item.text || "")));
   assert.equal(rebooted, false);
 });
 
@@ -513,6 +516,12 @@ test("pembungkus viewOnce dibuka untuk deteksi media", () => {
   assert.equal(bot.unwrapMediaWrappers(broken), broken);
 });
 
+test("stiker Lottie dibuka dari pembungkusnya dan tercatat sebagai stiker", async () => {
+  const message = { lottieStickerMessage: { message: { stickerMessage: { mimetype: "application/was", directPath: "/v/was", pngThumbnail: Buffer.from("png") } } } };
+  assert.equal(bot.unwrapMediaWrappers(message).stickerMessage.mimetype, "application/was");
+  assert.equal(await bot.stickerHistoryText({ message }), "[mengirim stiker animasi]");
+});
+
 test("stream media dihentikan segera saat melewati batas", async () => {
   async function* chunks() {
     yield Buffer.alloc(4, 1);
@@ -542,7 +551,7 @@ test("/clear, /memory, dan /reset mengelola konteks grup", async () => {
   bot.setSock(sock);
 
   await bot.handleMessage(msg({ text: "/memory" }));
-  assert.match(last(sock).text, /Hanya owner/);
+  assert.ok(sock.sent.some((item) => item.jid === GROUP && item.react?.text === "⛔") && !sock.sent.some((item) => item.jid === GROUP && /Hanya owner/.test(item.text || "")));
 
   await bot.handleMessage(msg({ from: OWNER, text: "/clear" }));
   assert.match(last(sock).text, /Percakapan aktif/);
@@ -595,7 +604,7 @@ test("pesan biasa mode LID memakai nomor jid sebagai identitas", async () => {
     });
     bot.setSock(sock);
 
-    await bot.handleMessage(msg({ from: OWNER, text: "/start" }));
+    bot.games.set(GROUP, { ball: 0, rally: 0, active: true, scores: {} });
     for (let i = 0; i < 3; i++) {
       await bot.handleMessage(msg({ text: "pong", participant: `${lid}@lid` }));
     }
@@ -657,7 +666,7 @@ test("owner dapat memberi, melihat, dan mencabut akses veto per grup", async () 
   assert.match(last(sock).text, /sudah dicabut/);
 
   await bot.handleMessage(msg({ text: "/clear" }));
-  assert.match(last(sock).text, /owner, admin grup, atau anggota/);
+  assert.ok(sock.sent.some((item) => item.jid === GROUP && item.react?.text === "⛔"), "akses sudah dicabut");
 });
 
 test("veto dari reply LID disimpan sebagai nomor PN peserta", async () => {
@@ -694,12 +703,274 @@ test("DM keluar ke nomor@s.whatsapp.net diarahkan ke alamat chat yang dipakai or
   const phone = "6281200001111";
   bot.memoryStore.recordParticipant({ phone, name: "Teman", groupId: "120363000000001@g.us", at: "2026-09-27 18:00 WIT" });
   assert.equal(bot.routeDmJid(`${phone}@s.whatsapp.net`), `${phone}@s.whatsapp.net`, "belum ada rute → apa adanya");
-  bot.rememberDmRoute(phone, "199003618717862@lid");
-  assert.equal(bot.routeDmJid(`${phone}@s.whatsapp.net`), "199003618717862@lid");
+  bot.rememberDmRoute(phone, "100000000000862@lid");
+  assert.equal(bot.routeDmJid(`${phone}@s.whatsapp.net`), "100000000000862@lid");
   assert.equal(bot.routeDmJid("120363000000001@g.us"), "120363000000001@g.us", "grup tidak disentuh");
-  assert.equal(bot.routeDmJid("199003618717862@lid"), "199003618717862@lid");
+  assert.equal(bot.routeDmJid("100000000000862@lid"), "100000000000862@lid");
   bot.rememberDmRoute(phone, `${phone}@s.whatsapp.net`);
   assert.equal(bot.routeDmJid(`${phone}@s.whatsapp.net`), `${phone}@s.whatsapp.net`, "kembali ke nomor bila dia chat lewat nomor");
   bot.rememberDmRoute(phone, "bukan-jid");
   assert.equal(bot.routeDmJid(`${phone}@s.whatsapp.net`), `${phone}@s.whatsapp.net`);
+});
+
+test("polling masuk: dicatat dengan kuncinya dan jadi teks riwayat; suara direkap dan masuk obrolan sebagai kejadian", async () => {
+  const crypto = require("node:crypto");
+  const polls = require("../ai/polls");
+  const oldDebounce = process.env.AI_DEBOUNCE_MS;
+  process.env.AI_DEBOUNCE_MS = "0";
+  try {
+    reset(OWNER, [GROUP]);
+    bot.groupAgent.resetHistories();
+    polls.reset();
+    const sock = makeSock();
+    const secret = crypto.randomBytes(32);
+    const creator = `${PLAYER}@s.whatsapp.net`;
+    await bot.dispatchInboundMessage({
+      key: { remoteJid: GROUP, fromMe: false, id: "POLL1", participant: creator },
+      pushName: "Aldo",
+      message: { messageContextInfo: { messageSecret: secret }, pollCreationMessageV3: { name: "Futsal kapan?", options: [{ optionName: "Sabtu" }, { optionName: "Minggu" }], selectableOptionsCount: 1 } },
+    }, { sock });
+    const poll = polls.get("POLL1");
+    assert.equal(poll.name, "Futsal kapan?");
+    assert.ok(bot.groupAgent.getHistory(GROUP).some((entry) => entry.text.startsWith('[polling: "Futsal kapan?"')));
+    const voter = "628333333333@s.whatsapp.net";
+    const vote = polls.encryptVote(secret, { pollId: "POLL1", creatorJid: creator, voterJid: voter, optionNames: ["Minggu"] });
+    const before = sock.sent.length;
+    const result = await bot.dispatchInboundMessage({
+      key: { remoteJid: GROUP, fromMe: false, id: "V1", participant: voter },
+      pushName: "Mira",
+      message: { pollUpdateMessage: { pollCreationMessageKey: { remoteJid: GROUP, id: "POLL1", participant: creator }, vote, senderTimestampMs: Date.now() } },
+    }, { sock });
+    assert.notEqual(result?.action, "replied");
+    assert.equal(sock.sent.length, before, "tanpa model, suara tidak dibalas apa pun");
+    // Belum tercatat selama orang itu mungkin masih mengklik; tercatat begitu tenang.
+    assert.ok(!bot.groupAgent.getHistory(GROUP).some((entry) => entry.text.startsWith("[memilih")));
+    polls.settleAll();
+    // Suara masuk obrolan sebagai kejadian, atas nama pemilih, lengkap dengan hasil sementara.
+    const voteEntry = bot.groupAgent.getHistory(GROUP).find((entry) => entry.text.startsWith('[memilih "Minggu" di polling "Futsal kapan?"'));
+    assert.ok(voteEntry, "suara tercatat di riwayat");
+    assert.match(voteEntry.text, /hasil sementara: Sabtu 0, Minggu 1/);
+    assert.deepEqual(polls.summary(polls.get("POLL1")).results.find((row) => row.option === "Minggu").voters, ["Mira"]);
+  } finally {
+    if (oldDebounce === undefined) delete process.env.AI_DEBOUNCE_MS; else process.env.AI_DEBOUNCE_MS = oldDebounce;
+  }
+});
+
+// ---- Pesan diedit (21 Des 2026): edit yang menambah tag ke Grad harus diproses ----
+function editFixture() {
+  const messageEdits = require("../ai/message-edits");
+  messageEdits.clear();
+  const agent = require("../ai/group-agent");
+  const sock = setBotUser({ id: `${OWNER}@s.whatsapp.net`, lid: "111222333444555@lid" });
+  reset(OWNER, [GROUP]);
+  agent.clearConversation(GROUP);
+  const secret = require("crypto").randomBytes(32);
+  const original = msg({ text: "eh siapa yg tau jadwal besok" });
+  original.key.id = "ORIG1";
+  original.message.messageContextInfo = { messageSecret: secret };
+  return { messageEdits, agent, sock, secret, original };
+}
+
+function secretEdit(messageEdits, secret, newMessage) {
+  const editor = `${PLAYER}@s.whatsapp.net`;
+  const enc = messageEdits.encryptEdit(secret, { id: "ORIG1", originalSender: editor, editor, message: newMessage });
+  const m = msg({ text: "" });
+  m.key.id = "EDIT1";
+  m.message = { secretEncryptedMessage: { targetMessageKey: { id: "ORIG1", remoteJid: GROUP, participant: editor }, encPayload: enc.encPayload, encIv: enc.encIv, secretEncType: messageEdits.SECRET_MESSAGE_EDIT } };
+  return m;
+}
+
+async function withLongDebounce(fn) {
+  const old = process.env.AI_DEBOUNCE_MS;
+  const oldDirect = process.env.AI_DEBOUNCE_DIRECT_MS;
+  process.env.AI_DEBOUNCE_MS = "60000";
+  process.env.AI_DEBOUNCE_DIRECT_MS = "60000";
+  try {
+    await fn();
+  } finally {
+    if (old === undefined) delete process.env.AI_DEBOUNCE_MS; else process.env.AI_DEBOUNCE_MS = old;
+    if (oldDirect === undefined) delete process.env.AI_DEBOUNCE_DIRECT_MS; else process.env.AI_DEBOUNCE_DIRECT_MS = oldDirect;
+  }
+}
+
+test("edit terenkripsi yang menambah tag ke Grad diproses sebagai panggilan", async () => {
+  await withLongDebounce(async () => {
+    const { messageEdits, agent, sock, secret, original } = editFixture();
+    const first = bot.handleMessage(original);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(agent.getHistory(GROUP).at(-1).mentioned_bot, false);
+
+    const edited = secretEdit(messageEdits, secret, {
+      extendedTextMessage: { text: "@111222333444555 eh siapa yg tau jadwal besok", contextInfo: { mentionedJid: ["111222333444555@lid"] } },
+    });
+    const second = bot.handleMessage(edited);
+    await new Promise((resolve) => setImmediate(resolve));
+    const entry = agent.getHistory(GROUP).at(-1);
+    assert.equal(entry.mentioned_bot, true, "edit yang menambah tag harus dihitung memanggil Grad");
+    assert.equal(entry.text, `@${agent.config().botName} eh siapa yg tau jadwal besok`);
+    assert.equal(entry.message_key?.id || "ORIG1", "ORIG1", "balasan mengutip pesan asli");
+
+    // Edit kedua atas pesan yang sama tidak memicu panggilan lagi.
+    const count = agent.getHistory(GROUP).length;
+    await bot.handleMessage(secretEdit(messageEdits, secret, { conversation: "@111222333444555 eh siapa yg tau jadwal besok??" }));
+    assert.equal(agent.getHistory(GROUP).length, count + 1, "tidak diproses ulang, isi barunya cukup dicatat");
+    assert.match(agent.getHistory(GROUP).at(-1).text, /^\[mengedit pesan #\d+ jadi: ".*besok\?\?"\]$/);
+
+    agent.clearConversation(GROUP);
+    await Promise.all([first, second]);
+    assert.equal(sock.sent.length, 0);
+  });
+});
+
+test("edit tanpa panggilan ke Grad dan edit pesan tak dikenal dilewati", async () => {
+  await withLongDebounce(async () => {
+    const { messageEdits, agent, secret, original } = editFixture();
+    const first = bot.handleMessage(original);
+    await new Promise((resolve) => setImmediate(resolve));
+    const count = agent.getHistory(GROUP).length;
+    assert.equal(await bot.handleMessage(secretEdit(messageEdits, secret, { conversation: "eh siapa yg tau jadwal lusa" })), null);
+    assert.equal(agent.getHistory(GROUP).length, count + 1);
+    assert.match(agent.getHistory(GROUP).at(-1).text, /^\[mengedit pesan #\d+ jadi: "eh siapa yg tau jadwal lusa"\]$/);
+    assert.equal(agent.getHistory(GROUP).filter((item) => item.is_bot).length, 0, "dicatat saja, Grad tidak terpancing membalas");
+
+    // Pesan ditarik → baris baru di belakang, isinya hilang dari laci.
+    const revoke = msg({ text: "" });
+    revoke.key = { ...original.key, id: "HAPUS1" };
+    revoke.message = { protocolMessage: { type: 0, key: { id: "ORIG1", remoteJid: GROUP } } };
+    assert.equal(await bot.handleMessage(revoke), null);
+    assert.match(agent.getHistory(GROUP).at(-1).text, /^\[menghapus pesan #\d+\]$/);
+    assert.ok(!agent.chatArchive.search({ chat: GROUP, query: "tau jadwal besok" }).messages.some((item) => item.text === "eh siapa yg tau jadwal besok"));
+
+    messageEdits.clear(); // seperti bot baru restart: kunci pesan asli hilang
+    assert.equal(await bot.handleMessage(secretEdit(messageEdits, secret, { conversation: "grad jadwal besok apa" })), null);
+    assert.equal(agent.getHistory(GROUP).length, count + 2, "edit atas pesan tak dikenal tidak diproses");
+    agent.clearConversation(GROUP);
+    await first;
+  });
+});
+
+test("edit format lama (protocolMessage) yang menambah nama Grad juga diproses", async () => {
+  await withLongDebounce(async () => {
+    const { agent, original } = editFixture();
+    const first = bot.handleMessage(original);
+    await new Promise((resolve) => setImmediate(resolve));
+    const edit = msg({ text: "" });
+    edit.key.id = "EDIT2";
+    edit.message = { protocolMessage: { type: 14, key: { id: "ORIG1", remoteJid: GROUP }, editedMessage: { conversation: "grad, siapa yg tau jadwal besok" } } };
+    const second = bot.handleMessage(edit);
+    await new Promise((resolve) => setImmediate(resolve));
+    const entry = agent.getHistory(GROUP).at(-1);
+    assert.equal(entry.text, "grad, siapa yg tau jadwal besok");
+    assert.equal(entry.mentioned_bot, true);
+    agent.clearConversation(GROUP);
+    await Promise.all([first, second]);
+  });
+});
+
+test("tag ke LID member diterjemahkan jadi nama dari memori bila metadata tanpa nama", async () => {
+  await withLongDebounce(async () => {
+    const agent = require("../ai/group-agent");
+    const sock = setBotUser({ id: `${OWNER}@s.whatsapp.net`, lid: "111222333444555@lid" });
+    sock.groupMetadata = async () => ({ subject: "Grup Test", participants: [{ id: "99988877766655@lid", phoneNumber: "628333333333@s.whatsapp.net" }] });
+    reset(OWNER, [GROUP]);
+    agent.clearConversation(GROUP);
+    bot.memoryStore.recordParticipant({ phone: "628333333333", name: "Bimo", groupId: GROUP });
+    const m = msg({ text: "@99988877766655 nanti bawa kabel ya", contextInfo: { mentionedJid: ["99988877766655@lid"] } });
+    const pending = bot.handleMessage(m);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(agent.getHistory(GROUP).at(-1).text, "@Bimo nanti bawa kabel ya");
+    agent.clearConversation(GROUP);
+    await pending;
+  });
+});
+
+test("DM: pesan yang ditarik hilang dari laci DM orang itu", async () => {
+  await withLongDebounce(async () => {
+    const { agent } = editFixture();
+    const memoryStore = require("../ai/memory-store");
+    const key = `dm:${memoryStore.normalizePhone(PLAYER)}`;
+    agent.remember(key, { sender: "Tester", senderId: PLAYER, text: "rahasia kecil soal nilai", messageKey: { id: "DM1" } });
+    assert.equal(agent.chatArchive.search({ chat: key, query: "rahasia" }).messages.length, 1);
+    const revoke = msg({ chat: `${PLAYER}@s.whatsapp.net`, text: "" });
+    revoke.key.id = "DM2";
+    revoke.message = { protocolMessage: { type: 0, key: { id: "DM1", remoteJid: `${PLAYER}@s.whatsapp.net` } } };
+    await bot.handleMessage(revoke);
+    assert.equal(agent.chatArchive.search({ chat: key, query: "rahasia" }).messages.length, 0);
+    agent.clearConversation(key);
+  });
+});
+
+test("pesan diedit ditandai dibaca lagi (id editan + id asli); DM orang asing tidak", async () => {
+  await withLongDebounce(async () => {
+    const { messageEdits, agent, sock, secret, original } = editFixture();
+    const first = bot.handleMessage(original);
+    await new Promise((resolve) => setImmediate(resolve));
+    const edited = secretEdit(messageEdits, secret, { conversation: "eh siapa yg tau jadwal lusa" });
+    await bot.handleMessage(edited);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const ids = sock.reads.map((key) => key.id);
+    assert.ok(ids.includes("ORIG1") && ids.includes(edited.key.id), ids.join(","));
+    agent.clearConversation(GROUP);
+    await first;
+
+    const stranger = msg({ chat: "628999000111@s.whatsapp.net", from: "628999000111", text: "" });
+    stranger.key.id = "ASING";
+    stranger.message = { protocolMessage: { type: 14, key: { id: "A0", remoteJid: stranger.key.remoteJid }, editedMessage: { conversation: "halo" } } };
+    const count = sock.reads.length;
+    await bot.handleMessage(stranger);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(sock.reads.length, count);
+  });
+});
+
+test("command owner oleh orang lain: ⛔ di grup, penjelasan ke DM sekali per jam, diulang terus = diabaikan", async () => {
+  const { reset: resetDeny } = require("../ai/command-deny");
+  const memoryStore = require("../ai/memory-store");
+  resetDeny();
+  reset(OWNER, [GROUP]);
+  const sock = makeSock();
+  bot.setSock(sock);
+  memoryStore.recordParticipant({ phone: PLAYER, name: "Tester", groupId: GROUP });
+  assert.equal(memoryStore.canDirectMessage(PLAYER), true);
+  for (const text of ["/reboot", "/agent off", "/stiker", "/skill", "/debug tag x", "/spicy on", "/reboot"]) await bot.handleMessage(msg({ text }));
+  const inGroup = sock.sent.filter((item) => item.jid === GROUP);
+  assert.equal(inGroup.length, 5, "setelah 5× tidak ditanggapi lagi");
+  assert.ok(inGroup.every((item) => item.react?.text === "⛔" && !item.text), "tidak ada teks di grup");
+  const dm = sock.sent.filter((item) => item.jid === `${PLAYER}@s.whatsapp.net`);
+  assert.deepEqual(dm.map((item) => item.text), ["❌ Hanya owner yang bisa me-restart bot."]);
+});
+
+test("command owner oleh orang yang belum boleh di-DM: hanya ⛔; di DM sendiri dibalas teks", async () => {
+  require("../ai/command-deny").reset();
+  reset(OWNER, [GROUP]);
+  const sock = makeSock();
+  bot.setSock(sock);
+  await bot.handleMessage(msg({ from: "628999000222", text: "/reboot" }));
+  assert.equal(sock.sent.length, 1);
+  assert.equal(sock.sent[0].react?.text, "⛔");
+  await bot.handleMessage(msg({ chat: `${PLAYER}@s.whatsapp.net`, text: "/reboot" }));
+  assert.match(last(sock).text, /Hanya owner/);
+});
+
+test("Grad tahu command yang dipakai & ditolak dari riwayat, tanpa memanggil model; /reset tidak mengisi riwayat lagi", async () => {
+  require("../ai/command-deny").reset();
+  reset(OWNER, [GROUP]);
+  const agent = require("../ai/group-agent");
+  agent.clearConversation(GROUP);
+  const sock = makeSock();
+  bot.setSock(sock);
+  const lines = () => agent.getHistory(GROUP).map((item) => `${item.sender}: ${item.text}`);
+  await bot.handleMessage(msg({ text: "/agent off", pushName: "Bimo" }));
+  await bot.handleMessage(msg({ from: OWNER, text: "/stiker", pushName: "Owner" }));
+  await bot.handleMessage(msg({ text: "/start", pushName: "Bimo" }));
+  assert.deepEqual(lines(), ['Bimo: [memakai command "/agent off" → DITOLAK, bukan haknya]', 'Owner: [memakai command "/stiker"]', 'Bimo: [memakai command "/start"]']);
+  for (let i = 0; i < 8; i++) await bot.handleMessage(msg({ text: "/reboot", pushName: "Bimo" }));
+  assert.ok(lines().filter((line) => /reboot/.test(line)).length <= 5, "yang diulang terus tidak membanjiri riwayat");
+  assert.ok(!sock.sent.some((item) => item.jid === GROUP && item.text && !/koleksi|stiker/i.test(item.text)), "Grad tidak berkomentar");
+  await bot.handleMessage(msg({ from: OWNER, text: "/reset" }));
+  assert.equal(agent.getHistory(GROUP).length, 0);
+  // Grup yang tidak diizinkan: tidak dicatat sama sekali.
+  reset(OWNER, []);
+  await bot.handleMessage(msg({ text: "/start" }));
+  assert.equal(agent.getHistory(GROUP).length, 0);
 });

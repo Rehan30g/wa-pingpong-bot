@@ -16,7 +16,7 @@ function customDir() {
 }
 
 // Frontmatter sederhana `kunci: nilai`; requires = daftar fitur dipisah koma.
-function parseSkill(raw, source) {
+function parseSkill(raw, source, maxBody = MAX_BODY) {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(String(raw));
   if (!match) return null;
   const meta = {};
@@ -32,7 +32,7 @@ function parseSkill(raw, source) {
     title: meta.title || name,
     description: meta.description.slice(0, 200),
     requires: String(meta.requires || "").split(",").map((item) => item.trim()).filter(Boolean),
-    body: body.slice(0, MAX_BODY),
+    body: body.slice(0, maxBody),
     source,
   };
 }
@@ -79,13 +79,16 @@ function getSkill(name, features = null) {
 }
 
 // Kontrol untuk toolContext agent loop (null bila tidak ada skill yang bisa dipakai).
-function forFeatures(features = null) {
-  const list = skillsFor(features);
+// hidden: skill yang tool-nya tidak tersedia di chat ini. learned: ikutkan skill buatan Grad
+// sendiri (hanya untuk subagent, yang bekerja di kandang).
+function forFeatures(features = null, hidden = [], { learned = false } = {}) {
+  const list = skillsFor(features).filter((skill) => !hidden.includes(skill.name));
+  if (learned) list.push(...require("./learned").list().slice(0, 40));
   if (!list.length) return null;
   return {
     names: () => list.map((skill) => skill.name),
     get: (name) => list.find((skill) => skill.name === String(name || "").trim().toLowerCase()) || null,
-    index: list.map((skill) => `- ${skill.name}: ${skill.description}`).join("\n"),
+    index: list.map((skill) => `- ${skill.name}: ${skill.description}${skill.source === "grad" ? " [pengalamanmu]" : ""}`).join("\n"),
   };
 }
 

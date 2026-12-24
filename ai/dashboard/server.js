@@ -194,7 +194,7 @@ function createDashboard({ context = {}, host, port, token } = {}) {
     "POST /api/stickers/remove": async (body) => {
       const sha = String(body.sha || "");
       if (!/^[a-f0-9]{64}$/.test(sha)) return [400, { error: "sha_tidak_valid" }];
-      const removed = await getStickerLibrary().remove(sha, { reason: String(body.reason || "dibuang owner lewat dashboard").slice(0, 200), source: "owner" });
+      const removed = await getStickerLibrary().remove(sha, { reason: String(body.reason || "dibuang owner lewat dashboard").slice(0, 200), source: "owner", ban: true });
       return removed ? { ok: true } : [404, { error: "tidak_ada_di_koleksi" }];
     },
 
@@ -208,8 +208,21 @@ function createDashboard({ context = {}, host, port, token } = {}) {
         people: memoryStore.listPeople().map((person) => ({
           phone: person.phone, name: person.name, profile: person.profile || "", relation: person.relation || "",
           lastSeen: person.last_seen_wit || null, groups: person.groups || [],
+          // Penilaian Grad per chat (29 Nov): owner bisa membaca & mengubah.
+          approaches: Object.entries(person.scoped_profiles || {}).map(([chat, scoped]) => ({
+            chat, approach: scoped.approach || "", byOwner: Boolean(scoped.approach_by_owner),
+          })).filter((item) => item.approach),
         })),
       };
+    },
+
+    "POST /api/memory/approach": async (body) => {
+      const phone = memoryStore.normalizePhone(String(body.phone || ""));
+      const chat = String(body.chat || "");
+      if (!phone || !/^(\d+@g\.us|\d+@s\.whatsapp\.net)$/.test(chat)) return [400, { error: "data_tidak_valid" }];
+      if (!memoryStore.getPerson(phone)) return [404, { error: "orang_tidak_dikenal" }];
+      const saved = memoryStore.setPersonApproach(phone, chat, String(body.approach || ""));
+      return { ok: true, approach: saved?.approach || "" };
     },
 
     "POST /api/memory/clear": async (body) => {
@@ -225,6 +238,16 @@ function createDashboard({ context = {}, host, port, token } = {}) {
       const cancelled = await scheduler.cancelJob(String(body.id || ""));
       if (cancelled) activity.record("job", { id: body.id, action: "cancel", by: "dashboard" });
       return cancelled ? { ok: true } : [404, { error: "job_tidak_ada" }];
+    },
+
+    "GET /api/dangling": async () => {
+      const dangling = require("../agent/dangling");
+      return { mode: dangling.danglingConfig().mode, records: dangling.listRecords(150), pending: dangling.pending() };
+    },
+    "POST /api/dangling/rate": async (body) => {
+      const rating = body.rating === "pas" || body.rating === "tidak_pas" ? body.rating : null;
+      const result = require("../agent/dangling").rate(String(body.id || ""), rating);
+      return result.ok ? result : [400, result];
     },
 
     "GET /api/settings": async () => ({ settings: runtimeSettings.listSettings() }),

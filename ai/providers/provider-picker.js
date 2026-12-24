@@ -69,12 +69,68 @@ function officialPrice(endpoints, model) {
   return { prompt: median(endpoints.map((item) => price(item, "prompt"))), completion: median(endpoints.map((item) => price(item, "completion"))) };
 }
 
+/**
+ * Owner 22 Des: Grad utama = token pertama tercepat (ttft), subagent = token/detik tertinggi
+ * (tps), dua-duanya tarif output DI BAWAH $1 per juta token. Batas bawah kecepatan di ttft
+ * mencegah provider yang cepat mulai tapi lambat menyelesaikan kalimatnya.
+ */
+function speedRows(endpoints, cfg) {
+  const maxOut = envNumber("GLM_PROVIDER_MAX_OUTPUT_PRICE", 1);
+  return endpoints.filter((item) => (item.supported_parameters || []).includes("tools") && (num(item.uptime_last_30m) ?? 0) >= cfg.minUptime)
+    .map((item) => ({ tag: item.tag || item.provider_name, latency: num(item.latency_last_30m?.p50 ?? item.latency_last_30m), tps: num(item.throughput_last_30m?.p50 ?? item.throughput_last_30m), out: (num(item.pricing?.completion) ?? Infinity) * 1e6 }))
+    .filter((row) => row.latency != null && row.tps && row.out < maxOut);
+}
+
+// Hasil ukur sendiri (provider-probe.js): model → { tag: {latency, tps} | {failed} }.
+const measuredByModel = new Map();
+function setMeasured(model, measured) {
+  measuredByModel.set(model, measured || {});
+  const cache = caches.get(model);
+  if (cache) caches.set(model, { ...cache, at: 0 }); // susun ulang di pesan berikutnya
+}
+
+function probeCandidates(endpoints, model, size = 14) {
+  const rows = speedRows(endpoints, pickerConfig());
+  const best = (compare) => [...rows].sort(compare).slice(0, size).map((row) => row.tag);
+  return [...new Set([...best((a, b) => a.latency - b.latency), ...best((a, b) => b.tps - a.tps)])];
+}
+
+function rankBySpeed(endpoints, cfg, model) {
+  // Sudah diukur sendiri → hanya yang terukur berhasil yang dipakai (kalau minimal 3).
+  const measured = measuredByModel.get(model) || {};
+  const all = speedRows(endpoints, cfg);
+  const known = all.filter((row) => measured[row.tag]?.latency).map((row) => ({ ...row, ...measured[row.tag] }));
+  // Provider tanpa cache prompt (terukur) disisihkan: prompt Grad ±12 rb token dibaca ulang tiap pesan.
+  const caching = known.filter((row) => measured[row.tag].caches !== false);
+  const rows = caching.length >= 3 ? caching : known.length >= 3 ? known : all;
+  const unique = (list) => [...new Set(list.map((row) => row.tag))].slice(0, cfg.size);
+  const minTps = envNumber("GLM_PROVIDER_TTFT_MIN_TPS", 100);
+  const quick = rows.filter((row) => row.tps >= minTps);
+  return {
+    ttft: unique((quick.length ? quick : rows).sort((a, b) => a.latency - b.latency)),
+    tps: unique([...rows].sort((a, b) => b.tps - a.tps)),
+    speeds: Object.fromEntries(rows.map((row) => [row.tag, { latency: row.latency, tps: row.tps }])),
+  };
+}
+
+// Pemimpin lama dipertahankan bila selisihnya ≤15%: gonta-ganti provider tiap 15 menit
+// membuang prompt cache (cache hanya berlaku per provider).
+function keepLeader(next, previous) {
+  for (const [tier, better] of [["ttft", (a, b) => a.latency <= b.latency * 1.15], ["tps", (a, b) => a.tps * 1.15 >= b.tps]]) {
+    const old = previous?.[tier]?.[0];
+    const best = next[tier]?.[0];
+    if (!old || !best || old === best || !next[tier].includes(old)) continue;
+    if (better(next.speeds[old], next.speeds[best])) next[tier] = [old, ...next[tier].filter((tag) => tag !== old)];
+  }
+  return next;
+}
+
 function rankEndpoints(endpoints = [], cfg = pickerConfig(), model = null) {
   const official = officialPrice(endpoints, model);
   cfg = { ...cfg, maxPromptPrice: cfg.maxPromptPrice ?? official.prompt, maxCompletionPrice: cfg.maxCompletionPrice ?? official.completion };
   const usable = endpoints.filter((item) => (item.supported_parameters || []).includes("tools")
     && (num(item.uptime_last_30m) ?? 0) >= cfg.minUptime);
-  const result = {};
+  const result = rankBySpeed(endpoints, cfg, model);
   for (const tier of ["fast", "balanced"]) {
     const rows = usable.map((item) => estimate(item, PROFILES[tier])).filter(Boolean)
       .filter((row) => row.prompt <= cfg.maxPromptPrice + 1e-9 && row.completion <= cfg.maxCompletionPrice + 1e-9);
@@ -117,6 +173,22 @@ function noteServed(order = [], servedName, at = Date.now(), model = "") {
   }
 }
 
+// Provider terakhir per chat (umur cache prompt ±5–10 menit).
+const STICKY_MS = 8 * 60_000;
+const sticky = new Map(); // kunci chat → { tag, at }
+function stickyOrder(key, order, now = Date.now()) {
+  const last = sticky.get(key);
+  if (!last || now - last.at > STICKY_MS || (demoted.get(`${key.split("|")[0]}|${providerKey(last.tag)}`) || 0) > now) return order;
+  return [last.tag, ...order.filter((tag) => tag !== last.tag)];
+}
+function noteSticky(key, order, servedName, latencyMs = 0, now = Date.now()) {
+  const tag = (order || []).find((item) => providerKey(item) === providerKey(servedName));
+  // Provider cadangan di luar daftar atau yang mendadak lambat tidak dijadikan langganan.
+  if (!tag || latencyMs > 20_000) sticky.delete(key);
+  else sticky.set(key, { tag, at: now });
+  if (sticky.size > 500) sticky.delete(sticky.keys().next().value);
+}
+
 // Yang sedang diturunkan dipindah ke belakang (bukan dibuang: tetap cadangan terakhir).
 function applyDemotions(order, at = Date.now(), model = "") {
   if (!order) return order;
@@ -140,7 +212,10 @@ function rankedOrder(tier, { model, fetchEndpoints } = {}) {
     inflight.set(model, fetchEndpoints(model)
       .then((endpoints) => {
         const ranking = rankEndpoints(endpoints, cfg, model);
-        if (ranking.fast.length && ranking.balanced.length) caches.set(model, { at: Date.now(), ranking });
+        if (ranking.fast.length && ranking.balanced.length) {
+          caches.set(model, { at: Date.now(), ranking: keepLeader(ranking, caches.get(model)?.ranking) });
+          console.log(`[PROVIDER] ${model}: Grad (token pertama) ${ranking.ttft.join(", ") || "-"} · subagent (token/detik) ${ranking.tps.join(", ") || "-"}`);
+        }
       })
       .catch((error) => {
         // Statistik gagal dimuat: jangan coba tiap pesan, tunggu jendela berikutnya.
@@ -161,8 +236,10 @@ function status() {
 
 function reset() {
   caches.clear();
+  measuredByModel.clear();
+  sticky.clear();
   inflight.clear();
   demoted.clear();
 }
 
-module.exports = { PROFILES, applyDemotions, noteServed, rankEndpoints, rankedOrder, reset, status };
+module.exports = { PROFILES, applyDemotions, keepLeader, noteSticky, probeCandidates, stickyOrder, setMeasured, noteServed, rankEndpoints, rankedOrder, reset, status };

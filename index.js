@@ -11,6 +11,16 @@ const {
 const { Boom } = require("@hapi/boom");
 const qrcode = require("qrcode-terminal");
 const { downloadContentFromMessage, getContentType } = require("@whiskeysockets/baileys");
+
+// Stiker beraudio WA baru dibungkus field protobuf yang tidak dikenal Baileys; lihat ai/wa-compat.js.
+require("./ai/wa-compat").installMessageDecodeCompat(require("@whiskeysockets/baileys").proto);
+
+const polls = require("./ai/polls");
+const messageEdits = require("./ai/message-edits");
+const typing = require("./ai/typing");
+const buttons = require("./ai/buttons");
+const memberTag = require("./ai/member-tag");
+const tagStatus = require("./ai/tag-status");
 const commands = require("fs")
   .readdirSync("./commands")
   .filter((f) => f.endsWith(".js"))
@@ -29,7 +39,10 @@ const { initGlobalLifecycle, getGlobalLifecycle } = require("./ai/runtime/lifecy
 const { getStickerCollector, stickerSha } = require("./ai/stickers/collector");
 const { getStickerLibrary } = require("./ai/stickers/library");
 const { handleStickerCommand } = require("./ai/stickers/commands");
+const { denyCommand } = require("./ai/command-deny");
 const stickerCurator = require("./ai/stickers/curator");
+const ownerBridge = require("./ai/owner-bridge");
+const moderation = require("./ai/moderation");
 const { processVoiceNote } = require("./ai/audio/voice-notes");
 const agentUsage = require("./ai/agent/usage");
 const featureSettings = require("./ai/features");
@@ -203,10 +216,23 @@ const msgRetryCounterCache = simpleCacheStore();
 async function startBot() {
   await initRuntime({ sock });
   const { state, saveCreds } = await useMultiFileAuthState("./auth");
-  const { version } = await fetchLatestBaileysVersion();
+  // Proxy khusus WhatsApp (WA_PROXY_URL, mis. socks5h://127.0.0.1:40000 lewat WARP): dipakai bila
+  // IP VPS ditolak WA (code=405 berulang). Kosong = langsung. Hanya soket & unduhan media WA.
+  let waAgent;
+  if (process.env.WA_PROXY_URL) {
+    const { SocksProxyAgent } = require("socks-proxy-agent");
+    waAgent = new SocksProxyAgent(process.env.WA_PROXY_URL);
+    console.log("[WA] Memakai proxy WhatsApp");
+  }
+  // Versi klien WA: revisi WhatsApp Web terbaru bila Baileys tertinggal (kalau tidak, server menolak
+  // dengan code=405); WA_VERSION="2.3000.NNN" mengunci manual. Lihat ai/wa-version.js.
+  const version = await require("./ai/wa-version").resolveWaVersion({
+    baileysVersion: async () => (await fetchLatestBaileysVersion()).version,
+  });
 
   sock = makeWASocket({
     version,
+    ...(waAgent ? { agent: waAgent, fetchAgent: waAgent } : {}),
     auth: state,
     printQRInTerminal: false,
     logger: pino({ level: "silent" }),
@@ -231,6 +257,9 @@ async function startBot() {
     for (const update of updates || []) groupMetadataCache.delete(update.id);
   });
   sock.ev.on("group-participants.update", ({ id }) => groupMetadataCache.delete(id));
+  // Status mengetik orang lain: Grad menunggu pengirim yang pesannya sedang ditampung (ai/typing.js).
+  sock.ev.on("presence.update", (update) => typing.notePresence(update));
+  typing.setSubscriber((chatJid) => sock?.presenceSubscribe?.(chatJid));
 
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
@@ -241,8 +270,12 @@ async function startBot() {
     if (connection === "open") {
       connectionOpen = true;
       console.log("[+] Bot terhubung!");
+      ownerBridge.startOwnerBridge(() => (connectionOpen ? { sock, owner: data.owner } : null));
+      tagStatus.restoreAfterRestart(); // tag yang tertinggal di status tugas/diam → tag dasar
       console.log("[i] Kirim /verify dari WhatsApp untuk menjadi owner.");
       startPresenceKeepAlive();
+      require("./ai/providers/provider-probe").start([process.env.CHAT_MODEL, process.env.SUBAGENT_MODEL]);
+      groupAgent.resumeSubagents(sock); // tugas subagent yang terputus restart dilanjutkan
       stickerCurator.startCurationScheduler();
       const lifecycle = getGlobalLifecycle();
       if (lifecycle) {
@@ -275,14 +308,15 @@ async function startBot() {
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
-    for (const m of messages) {
-      if (!m.message || m.key.fromMe) continue;
+    // Dimulai berurutan tapi tidak saling menunggu: dulu pesan ke-2 dalam satu batch baru dilihat setelah
+    // pesan ke-1 selesai diproses Grad (bisa puluhan detik bila itu tugas panjang), termasuk command.
+    await Promise.all(messages.filter((m) => m.message && !m.key.fromMe).map(async (m) => {
       try {
         await dispatchInboundMessage(m, { sock });
       } catch (e) {
         console.error("[E]", e);
       }
-    }
+    }));
   });
 }
 
@@ -290,8 +324,9 @@ async function startBot() {
 function unwrapMediaWrappers(message) {
   let current = message;
   while (current) {
-    // Dokumen dengan caption dibungkus documentWithCaptionMessage.
-    const wrapper = current.viewOnceMessage || current.viewOnceMessageV2 || current.documentWithCaptionMessage;
+    // Dokumen dengan caption dibungkus documentWithCaptionMessage,
+    // stiker animasi Lottie dibungkus lottieStickerMessage.
+    const wrapper = current.viewOnceMessage || current.viewOnceMessageV2 || current.documentWithCaptionMessage || current.lottieStickerMessage;
     if (!wrapper?.message || wrapper.message === current) break;
     current = wrapper.message;
   }
@@ -306,6 +341,9 @@ function getText(m) {
     content.imageMessage?.caption ||
     content.videoMessage?.caption ||
     content.documentMessage?.caption ||
+    polls.pollText(polls.pollFromMessage(m.message)) ||
+    buttons.responseText(m.message) ||
+    buttons.interactiveText(m.message) ||
     ""
   ).trim();
 }
@@ -374,6 +412,7 @@ function getContextInfo(m) {
     m.message?.documentMessage?.contextInfo ||
     m.message?.documentWithCaptionMessage?.message?.documentMessage?.contextInfo ||
     m.message?.stickerMessage?.contextInfo ||
+    buttons.responseContext(m.message) ||
     {}
   );
 }
@@ -388,6 +427,8 @@ function getQuotedText(m) {
     quoted.videoMessage?.caption ||
     quoted.documentMessage?.caption ||
     (quoted.documentMessage ? documentLabel(documentMeta(quoted.documentMessage)) : "") ||
+    polls.pollText(polls.pollFromMessage(quoted)) ||
+    buttons.interactiveText(quoted) ||
     ""
   ).trim();
 }
@@ -440,7 +481,10 @@ function mentionTokens(jid, metadata) {
   }
   const participant = metadata ? participantForIdentity(metadata, jid) : null;
   const aliases = participant ? participantIdentities(participant) : [normalized];
-  const display = participant?.name || participant?.notify || aliases[0] || normalized;
+  // Metadata grup WA jarang membawa nama peserta; tanpa ini tag ke LID member tetap
+  // "@7710…" mentah di riwayat dan Grad tidak tahu siapa yang di-tag (kasus 21 Des).
+  const known = participant ? memoryStore.getPerson(canonicalParticipantIdentity(participant, jid))?.name : null;
+  const display = participant?.name || participant?.notify || known || aliases[0] || normalized;
   return { aliases: [...new Set([normalized, ...aliases].filter(Boolean))], display };
 }
 
@@ -527,6 +571,23 @@ function isAdminParticipant(metadata, senderId) {
   const participant = participantForIdentity(metadata, senderId);
   return participant?.admin === "admin" || participant?.admin === "superadmin";
 }
+
+// Moderasi: owner & admin grup dilindungi; metadata tidak terbaca = anggap dilindungi.
+moderation.configure({
+  getSock: () => sock,
+  async isProtected(groupId, identities) {
+    const ids = identities.filter(Boolean);
+    if (data.owner && ids.some((id) => identitiesMatch(id, data.owner))) return true;
+    const metadata = await getGroupMetadataSafe(groupId);
+    if (!metadata) return true;
+    const participant = participantForIdentities(metadata, ids);
+    return participant?.admin === "admin" || participant?.admin === "superadmin";
+  },
+  async botIsAdmin(groupId) {
+    const participant = participantForIdentities(await getGroupMetadataSafe(groupId), botIdentities());
+    return participant?.admin === "admin" || participant?.admin === "superadmin";
+  },
+});
 
 function groupVetoUsers(groupId) {
   const users = data.vetoAccess?.[groupId];
@@ -625,6 +686,12 @@ async function getAiMedia(m) {
     // WhatsApp modern kadang hanya mengirim directPath tanpa url; keduanya bisa diunduh.
     const media = candidates.find((candidate) => candidate.msg?.url || candidate.msg?.directPath);
     if (!media) return null;
+    // Stiker Lottie berupa arsip .was, bukan gambar: model hanya bisa melihat
+    // thumbnail bawaannya (kalau ada). Arsipnya sendiri jangan dikirim ke model.
+    if (media.msg.mimetype === "application/was") {
+      const thumbnail = media.msg.pngThumbnail;
+      return thumbnail?.length ? { type: "image", kind: "sticker", format: "png", dataUrl: `data:image/png;base64,${Buffer.from(thumbnail).toString("base64")}` } : null;
+    }
     const limit = maxMediaBytes();
     const declaredLength = mediaFileLength(media.msg);
     if (declaredLength != null && declaredLength > limit) {
@@ -667,7 +734,7 @@ async function addMediaMotion(media, m) {
   const source = media.motionSource;
   delete media.motionSource;
   try {
-    if (media.kind === "sticker" && typeof media.dataUrl === "string") {
+    if (media.kind === "sticker" && media.format !== "png" && typeof media.dataUrl === "string") {
       const direct = unwrapMediaWrappers(m?.message)?.stickerMessage;
       const quoted = unwrapMediaWrappers(getContextInfo(m || {})?.quotedMessage)?.stickerMessage;
       const buffer = Buffer.from(media.dataUrl.split(",")[1] || "", "base64");
@@ -715,17 +782,37 @@ require("./ai/agent/mentions").setMentionJidResolver(async (groupId, phone) => {
   return participant?.id || `${phone}@s.whatsapp.net`;
 });
 groupAgent.setStickerDownloader((stickerMessage) => downloadMedia({ message: { stickerMessage } }, { maxBytes: 2 * 1_048_576 }));
+polls.setSocket(() => sock);
+// Pesan bertombol (fitur eksperimental `tombol`): relay langsung dengan node <biz>,
+// lewat rute DM yang sama dengan sendMessage dan disimpan untuk permintaan kirim ulang.
+buttons.setSocket(() => sock);
+tagStatus.setSocket(() => sock);
+buttons.setSender(async (jid, message) => {
+  const sent = await buttons.relayDirect(sock, routeDmJid(jid), message);
+  rememberSentMessage(sent);
+  return sent;
+});
+// Sesi klik polling yang sudah tenang → satu baris riwayat atas nama pemilih (tanpa model).
+polls.setSettleHandler(({ voterId, text, context }) => {
+  if (!context?.historyKey) return;
+  groupAgent.remember(context.historyKey, { sender: context.sender, senderId: voterId, text, isBot: false });
+});
 
 // Voice note langsung dan yang di-reply → teks transkrip + mp3 untuk listen_audio.
 async function readVoiceNotes(m, { jid, isGroup, senderJid }) {
   if (!groupAgent.isConfigured()) return null;
-  const direct = unwrapMediaWrappers(m.message)?.audioMessage || null;
+  const directContent = unwrapMediaWrappers(m.message);
   const contextInfo = getContextInfo(m);
-  const quoted = unwrapMediaWrappers(contextInfo.quotedMessage)?.audioMessage || null;
+  const quotedContent = unwrapMediaWrappers(contextInfo.quotedMessage);
+  // Stiker beraudio: audio menempel di stiker; ptt=false supaya diberi label "audio", bukan "voice note".
+  const stickerAudio = (content) => (content?.stickerMessage?.embeddedAudio ? Object.assign(content.stickerMessage.embeddedAudio, { ptt: false, isStickerAudio: true }) : null);
+  const directIsSticker = !directContent?.audioMessage && Boolean(stickerAudio(directContent));
+  const direct = directContent?.audioMessage || stickerAudio(directContent) || null;
+  const quoted = quotedContent?.audioMessage || stickerAudio(quotedContent) || null;
   if (!direct && !quoted) return null;
   // Fitur "audio" mati: voice note tidak dikirim ke model audio sama sekali.
   if (!featureSettings.isEnabled(isGroup ? jid : `${memoryStore.normalizePhone(senderJid)}@s.whatsapp.net`, "audio")) {
-    const label = (audio) => `[${audio.ptt === false ? "audio" : "voice note"} ${formatDuration(audio.seconds)}]`;
+    const label = (audio) => (audio.isStickerAudio ? "[stiker bersuara]" : `[${audio.ptt === false ? "audio" : "voice note"} ${formatDuration(audio.seconds)}]`);
     return { direct: direct ? { text: label(direct), audio: null } : null, quoted: quoted ? { text: label(quoted), audio: null } : null };
   }
   const chatKey = isGroup ? jid : directAgent.dmKey(senderJid);
@@ -739,11 +826,13 @@ async function readVoiceNotes(m, { jid, isGroup, senderJid }) {
     audioMessage,
     messageId,
     context,
+    kind: audioMessage.isStickerAudio ? "sticker" : undefined,
     download: () => downloadMedia({ message: { audioMessage } }, { maxBytes: Math.max(1, Number(process.env.AI_MAX_AUDIO_MB) || 16) * 1_048_576 }),
   });
   return {
     direct: direct ? await read(direct, m.key?.id) : null,
     quoted: quoted ? await read(quoted, contextInfo.stanzaId) : null,
+    directIsSticker,
   };
 }
 
@@ -777,6 +866,8 @@ function observeStickerTraffic({ m, jid, isGroup, isAllowedGroup, text, senderJi
   const chatId = isGroup || !senderPhoneVerified ? jid : `${memoryStore.normalizePhone(senderJid)}@s.whatsapp.net`;
   if (!featureSettings.isEnabled(chatId, "stiker")) return;
   const sticker = unwrapMediaWrappers(m.message)?.stickerMessage || null;
+  // Koleksi Grad hanya menyimpan webp; stiker Lottie (.was) tidak bisa dikirim ulang.
+  if (sticker?.mimetype === "application/was") return;
   if (!sticker && (!text || /^[/!]/.test(text))) return;
   getStickerCollector().observe({
     chatId,
@@ -810,7 +901,8 @@ async function stickerHistoryText(m, media = null) {
     } catch {}
   }
   if (media?.motion) return motion.motionHistoryText({ kind: "sticker", label, motion: media.motion });
-  return label ? `[mengirim stiker: ${label}]` : "[mengirim stiker]";
+  if (label) return `[mengirim stiker: ${label}]`;
+  return sticker?.mimetype === "application/was" ? "[mengirim stiker animasi]" : "[mengirim stiker]";
 }
 
 function videoHistoryText(media) {
@@ -818,7 +910,41 @@ function videoHistoryText(media) {
   return media?.format === "gif" ? "[mengirim GIF]" : "[mengirim video]";
 }
 
-async function runLegacyMessageFlow({
+// Command yang dikenali; dipakai untuk mencatatnya di riwayat Grad. /claude sengaja tidak ada
+// (isinya percakapan owner dengan Claude, bukan urusan Grad).
+const KNOWN_COMMANDS = new Set(["agent", "allow", "deny", "clear", "debug", "fitur", "grup", "memory", "menu", "owner", "qr", "react", "reboot", "reset", "s", "score", "skill", "spicy", "start", "stiker", "sticker", "stop", "unveto", "verify", "veto"].map((name) => `/${name}`));
+
+/**
+ * Owner 23 Des: Grad tahu siapa memakai command apa dan mana yang ditolak, tapi tidak menanggapi
+ * kecuali dipanggil. Hanya satu baris di belakang riwayat: decider dan model tidak dipanggil.
+ */
+function noteCommand({ m, jid, isGroup, isAllowedGroup, text, cmd, senderJid, senderTag, senderPhoneVerified, fromOwner }, outcome) {
+  const word = cmd.split(/\s+/)[0];
+  if (!KNOWN_COMMANDS.has(word) || outcome.denied === "diabaikan") return;
+  if (isGroup ? !isAllowedGroup : !(fromOwner || memoryStore.canDirectMessage(senderJid))) return;
+  // Riwayat baru saja dikosongkan: jangan diisi lagi oleh command pengosongnya.
+  if ((word === "/clear" || word === "/reset") && !outcome.denied) return;
+  const shown = text.replace(/\s+/g, " ").trim().slice(0, 80);
+  groupAgent.remember(isGroup ? jid : `dm:${memoryStore.normalizePhone(senderJid)}`, {
+    sender: m.pushName || senderTag,
+    senderId: senderPhoneVerified ? senderJid : "nomor-tidak-diketahui",
+    text: `[memakai command "${shown}"${outcome.denied ? " → DITOLAK, bukan haknya" : ""}]`,
+    messageKey: m.key,
+  });
+}
+
+async function runLegacyMessageFlow(args) {
+  const commandOutcome = {};
+  try {
+    return await processLegacyMessage({ ...args, commandOutcome });
+  } finally {
+    if (args.cmd.startsWith("/")) {
+      try { noteCommand(args, commandOutcome); } catch (error) { console.warn("[COMMAND] gagal dicatat:", error.message); }
+    }
+  }
+}
+
+async function processLegacyMessage({
   m,
   jid,
   isGroup,
@@ -835,10 +961,53 @@ async function runLegacyMessageFlow({
   metadataCache,
   senderParticipant,
   activeSock,
+  commandOutcome = {},
 }) {
   const currentSock = activeSock || sock;
+  // Command yang bukan haknya: ⛔ di grup, penjelasan ke DM (ai/command-deny.js).
+  const deny = async (message) => {
+    commandOutcome.denied = await denyCommand({ sock: currentSock, jid, isGroup, key: m.key, senderId: senderJid, phoneVerified: senderPhoneVerified, text: message });
+  };
+
+  // ===== MODERASI (hapus spam/seksual/blacklist) sebelum pesan diproses apa pun =====
+  let senderProtected = true;
+  if (isGroup && isAllowedGroup && moderation.enabled(jid)) {
+    const metadata = await loadSenderMetadata();
+    senderProtected = fromOwner || !metadata || isAdminParticipant(metadata, senderJid)
+      || ["admin", "superadmin"].includes(participantForIdentities(metadata, senderIdentities)?.admin);
+    const context = getContextInfo(m);
+    const quoted = context?.stanzaId ? {
+      id: context.stanzaId,
+      key: { remoteJid: jid, id: context.stanzaId, participant: context.participant, fromMe: botIdentities().includes(normalizeJid(context.participant)) },
+      mark: moderation.fingerprint(unwrapMediaWrappers(context.quotedMessage) || {}, getQuotedText(m)),
+    } : null;
+    if (await moderation.handle({ chatId: jid, key: m.key, content: unwrapMediaWrappers(m.message) || {}, text, identities: [senderJid, ...senderIdentities], quoted, sock: currentSock, isProtected: senderProtected })) return;
+  }
 
   observeStickerTraffic({ m, jid, isGroup, isAllowedGroup, text, senderJid, senderTag, senderPhoneVerified });
+
+  // Ketukan pada pertanyaan sekali-jawab (/debug userask): jawaban pertama menang,
+  // pesan TOMBOL-nya dihapus untuk semua (pertanyaan tetap ada) supaya tidak ada yang memilih dobel.
+  const askHit = buttons.askTap(m.message);
+  if (askHit) {
+    const who = m.pushName || senderTag;
+    const claim = buttons.claimAsk(askHit.token, askHit.index, who);
+    if (claim.first) {
+      console.log(`[TOMBOL] userask dijawab token=${askHit.token} pilihan=${askHit.index + 1}`);
+      try {
+        await currentSock.sendMessage(claim.ask.key.remoteJid, { delete: claim.ask.key });
+      } catch (error) {
+        console.warn("[TOMBOL] gagal menghapus pertanyaan:", error.message);
+      }
+      // Pesan tombol sudah dihapus; jawaban mengutip pesan pertanyaan yang tetap ada.
+      const quoted = claim.ask.questionSent?.key ? { quoted: claim.ask.questionSent } : undefined;
+      await currentSock.sendMessage(jid, { text: `✅ ${who} memilih: *${claim.option}*` }, quoted);
+    } else if (claim.duplicate) {
+      console.log(`[TOMBOL] userask ketukan dobel ditolak token=${askHit.token}`);
+      await currentSock.sendMessage(jid, { text: `⏱️ ${who}, pertanyaan itu sudah dijawab ${claim.ask.answered.by} (${claim.ask.answered.option}).` });
+    }
+    return;
+  }
 
   // /task hanyalah alias: isinya diperlakukan sebagai pesan yang ditujukan ke
   // bot dan masuk agent loop seperti mention biasa (Plan v2 M1).
@@ -883,7 +1052,7 @@ async function runLegacyMessageFlow({
   // ===== RESTART BOT (khusus owner, dari mana saja) =====
   if (cmd === "/reboot") {
     if (!fromOwner) {
-      await sock.sendMessage(jid, { text: "❌ Hanya owner yang bisa me-restart bot." });
+      await deny("❌ Hanya owner yang bisa me-restart bot.");
       return;
     }
     await sock.sendMessage(jid, { text: "♻️ Bot sedang di-restart...\nKode terbaru akan dimuat setelah bot kembali online." });
@@ -891,10 +1060,105 @@ async function runLegacyMessageFlow({
     return;
   }
 
+  // ===== DEBUG (khusus owner) =====
+  // /debug ngetik [off]: Grad melaporkan status mengetik owner di chat ini secara realtime
+  // (cek apakah WA benar mengirim presence ke bot; dasar fitur tunggu-yang-mengetik).
+  if (cmd === "/debug" || cmd.startsWith("/debug ")) {
+    if (!fromOwner) return void await deny("❌ Hanya owner yang bisa menggunakan perintah ini.");
+    const [, what, flag] = cmd.split(/\s+/);
+    if (what === "tombol") {
+      // Semua format native_flow, satu pesan per format (tidak tergantung fitur `tombol`).
+      await sock.sendMessage(jid, { text: `🔧 Kirim ${buttons.DEMO_FORMATS.length} format pesan bertombol (native_flow). Lihat mana yang tampil di HP-mu.` });
+      const { results = [], error } = await buttons.sendDemo(jid, { sock: activeSock || sock });
+      const lines = error ? [`❌ ${error}`] : results.map((r) => `${r.ok ? "✅" : "❌"} #${r.index} ${r.title}${r.ok ? "" : ` — ${r.error}`}`);
+      await sock.sendMessage(jid, { text: ["🔧 Hasil kirim (✅ = diterima server; tampil/tidaknya cek di HP):", ...lines].join("\n") });
+      return;
+    }
+    if (what === "userask") {
+      // /debug userask [Pertanyaan? | A | B | C] — tanpa isi = contoh bawaan.
+      const raw = text.replace(/^[/!]debug\s+userask\s*/i, "");
+      const parts = raw.split("|").map((part) => part.trim()).filter(Boolean);
+      const spec = parts.length >= 3
+        ? { question: parts[0], options: parts.slice(1) }
+        : { question: "Grad mau traktir, enaknya makan apa?", options: ["Bakso", "Mie ayam", "Soto"] };
+      const result = await buttons.sendAsk(jid, spec, { sock: activeSock || sock });
+      if (result.error) await sock.sendMessage(jid, { text: `❌ ${result.error}. Format: /debug userask Pertanyaan? | Pilihan A | Pilihan B` });
+      return;
+    }
+    if (what === "tag" || what === "taglive") {
+      // Tag anggota Grad sendiri di grup ini (ai/member-tag.js). /debug tag <teks>|hapus;
+      // /debug taglive [teks akhir] = tag berhitung 1–9 lalu berhenti di teks akhir (default "AI").
+      if (!jid.endsWith("@g.us")) {
+        await sock.sendMessage(jid, { text: "🔧 Tag anggota hanya ada di grup. Pakai di grupnya: /debug tag <teks>|hapus atau /debug taglive [teks akhir]" });
+        return;
+      }
+      const raw = text.replace(/^[/!]debug\s+(?:taglive|tag)\s*/i, "").trim();
+      if (what === "taglive") {
+        const finalLabel = raw || "AI";
+        await sock.sendMessage(jid, { text: `🔧 taglive mulai: tag Grad berhitung 1–9 lalu berhenti di "${finalLabel}". Lihat di atas nama Grad.` });
+        const result = await memberTag.countdown(() => activeSock || sock, jid, { finalLabel });
+        if (result.ok) tagStatus.noteManual(jid, result.finalLabel);
+        await sock.sendMessage(jid, { text: result.ok ? `✅ taglive selesai: ${result.sent.length} perubahan, tag sekarang "${result.finalLabel}".` : `❌ taglive berhenti: ${result.error}${result.sent?.length ? ` (terakhir terkirim "${result.sent.at(-1)}")` : ""}` });
+        return;
+      }
+      if (!raw) {
+        await sock.sendMessage(jid, { text: "🔧 Format: /debug tag <teks, maks 30 karakter> · hapus tag: /debug tag hapus" });
+        return;
+      }
+      const checked = memberTag.validateLabel(raw);
+      if (checked.error) {
+        await sock.sendMessage(jid, { text: `❌ Tag tidak dikirim: ${checked.error}` });
+        return;
+      }
+      try {
+        await memberTag.sendMemberLabel(activeSock || sock, jid, checked.label);
+        tagStatus.noteManual(jid, checked.label); // tag owner = tag dasar grup ini
+        await sock.sendMessage(jid, { text: checked.label ? `🔧 Tag anggota Grad diubah jadi "${checked.label}". Cek di info grup / di atas nama Grad.` : "🔧 Tag anggota Grad dihapus." });
+      } catch (error) {
+        await sock.sendMessage(jid, { text: `❌ Gagal ubah tag: ${error.message}` });
+      }
+      return;
+    }
+    if (what !== "ngetik") {
+      await sock.sendMessage(jid, { text: "Debug yang ada: /debug ngetik [off] (lapor status mengetikmu realtime), /debug tombol (semua format pesan bertombol), /debug userask [Pertanyaan? | A | B] (pertanyaan sekali jawab), /debug tag <teks>|hapus (tag anggota Grad di grup ini), /debug taglive [teks akhir] (tag hitung 1–9 lalu berhenti, default AI)" });
+      return;
+    }
+    if (flag === "off") {
+      const was = typing.stopDebug(jid);
+      await sock.sendMessage(jid, { text: was ? "🔧 debug ngetik dimatikan." : "🔧 debug ngetik memang belum nyala di chat ini." });
+      return;
+    }
+    const target = jid;
+    typing.startDebug(jid, typing.actorJids(m, jid), (line) => (activeSock || sock).sendMessage(target, { text: line }));
+    await sock.sendMessage(jid, { text: "🔧 debug ngetik nyala. Coba mulai mengetik — tiap statusmu berubah aku kabari. Matikan: /debug ngetik off (mati sendiri setelah 30 menit)." });
+    return;
+  }
+
+  // ===== MODE SPICY (owner, per grup) =====
+  if (cmd === "/spicy" || cmd.startsWith("/spicy ")) {
+    if (!fromOwner) return void await deny("❌ Hanya owner yang bisa menggunakan perintah ini.");
+    const spicy = require("./ai/spicy");
+    const parts = cmd.split(/\s+/);
+    const arg = parts[1] || "status";
+    if (!isGroup) {
+      await sock.sendMessage(jid, { text: "Pakai di dalam grup: /spicy on [menit], /spicy off, atau /spicy status" });
+      return;
+    }
+    if (arg === "on" || arg === "off") spicy.set(jid, arg === "on", Number(parts[2]) || undefined);
+    if (arg === "status") {
+      const left = Math.ceil(spicy.remainingMs(jid) / 60_000);
+      await sock.sendMessage(jid, { text: left ? `🌶️ spicy aktif, padam sendiri ${left} menit lagi` : "spicy mati" });
+      return;
+    }
+    // Senyap: cukup reaksi pada perintahnya (🌶️ aktif, ❌ mati), tanpa pesan ke grup.
+    await sock.sendMessage(jid, { react: { text: spicy.isOn(jid) ? "🌶️" : "❌", key: m.key } });
+    return;
+  }
+
   // ===== KONTROL AGEN (khusus owner) =====
   if (cmd === "/agent" || cmd.startsWith("/agent ")) {
     if (!fromOwner) {
-      await sock.sendMessage(jid, { text: "❌ Hanya owner yang bisa mengatur agen." });
+      await deny("❌ Hanya owner yang bisa mengatur agen.");
       return;
     }
     const arg = cmd.split(/\s+/)[1] || "status";
@@ -939,8 +1203,12 @@ async function runLegacyMessageFlow({
     return;
   }
 
+  // ===== JEMBATAN CLAUDE (DM owner) =====
+  if (await ownerBridge.handleClaudeCommand({ sock, jid, text, fromOwner, isGroup })) return;
+
   // ===== KOLEKSI STIKER GRAD (khusus owner) =====
-  if (await handleStickerCommand({ sock, jid, cmd, text, fromOwner })) return;
+  if (await handleStickerCommand({ sock, jid, cmd, text, fromOwner, deny })) return;
+  if (await require("./ai/skills/commands").handleSkillCommand({ sock, jid, cmd, text, fromOwner, deny })) return;
 
   // ===== FITUR PER GRUP (admin WA grup lewat DM; di grup read-only) =====
   if (await handleFeatureCommand({
@@ -958,25 +1226,25 @@ async function runLegacyMessageFlow({
   // ===== AKTIVASI GRUP (khusus owner) =====
   if (cmd === "/allow" || cmd === "/deny") {
     if (!fromOwner) {
-      await sock.sendMessage(jid, { text: "❌ Hanya owner yang bisa menggunakan perintah ini." });
+      await deny("❌ Hanya owner yang bisa menggunakan perintah ini.");
       return;
     }
     if (!isGroup) {
       await sock.sendMessage(jid, { text: "⚠️ Perintah ini hanya bisa dipakai di dalam grup." });
       return;
     }
-    const meta = metadataCache || await sock.groupMetadata(jid);
     if (cmd === "/allow") {
       if (!data.allowedGroups.includes(jid)) {
         data.allowedGroups.push(jid);
         saveData();
       }
-      await sock.sendMessage(jid, { text: `✅ Bot *AKTIF* di grup *${meta.subject}*!\n\n🎮 Perintah:\n• /start — mulai game ping-pong\n• pong — pukul bolanya!\n• /score — lihat skor\n• /stop — hentikan game` });
+      // Owner 27 Nov: aktivasi cukup reaction, tanpa pesan ke grup.
+      await sock.sendMessage(jid, { react: { text: "✅", key: m.key } });
     } else {
       data.allowedGroups = data.allowedGroups.filter((g) => g !== jid);
       games.delete(jid);
       saveData();
-      await sock.sendMessage(jid, { text: `🔴 Bot *NONAKTIF* di grup *${meta.subject}*.` });
+      await sock.sendMessage(jid, { react: { text: "🔴", key: m.key } });
     }
     return;
   }
@@ -986,7 +1254,11 @@ async function runLegacyMessageFlow({
   // hanya di grup yang diizinkan dan DM yang di-whitelist.
   const voicePermitted = isGroup ? isAllowedGroup : (fromOwner || memoryStore.canDirectMessage(senderJid));
   const voice = voicePermitted ? await readVoiceNotes(m, { jid, isGroup, senderJid }) : null;
-  if (voice?.direct && !text) text = voice.direct.text;
+  if (voice?.direct?.text && await moderation.handleTranscript({ chatId: jid, key: m.key, transcript: voice.direct.text, sock: currentSock, isProtected: senderProtected })) return;
+  // Audio stiker tidak menggantikan teks pesan: stikernya tetap dibaca, audionya ditempel di belakang (stickerHistoryText).
+  if (voice?.direct && !text && !voice.directIsSticker) text = voice.direct.text;
+  // Transkrip audio stiker beraudio ditempel di belakang teks riwayat stikernya.
+  const withStickerAudio = (base) => (voice?.directIsSticker && voice.direct?.text ? `${base} ${voice.direct.text}` : base);
   const quotedText = getQuotedText(m) || voice?.quoted?.text || "";
   const audio = voice?.direct?.audio || voice?.quoted?.audio || null;
 
@@ -1012,7 +1284,7 @@ async function runLegacyMessageFlow({
       message: m,
       phone: senderJid,
       senderName: m.pushName || senderTag,
-      text: dmDocument && !dmDocument.quoted ? [text, documentLabel(dmDocument)].filter(Boolean).join(" ") : text || dmVisual || (dmMedia?.kind === "sticker" ? await stickerHistoryText(m, dmMedia) : dmMedia?.type === "video" ? videoHistoryText(dmMedia) : "[mengirim gambar]"),
+      text: withStickerAudio(dmDocument && !dmDocument.quoted ? [text, documentLabel(dmDocument)].filter(Boolean).join(" ") : text || dmVisual || (dmMedia?.kind === "sticker" || unwrapMediaWrappers(m.message)?.stickerMessage ? await stickerHistoryText(m, dmMedia) : dmMedia?.type === "video" ? videoHistoryText(dmMedia) : "[mengirim gambar]")),
       quotedText,
       media: dmMedia,
       document: dmDocument,
@@ -1028,7 +1300,7 @@ async function runLegacyMessageFlow({
   // Owner dapat memberi hak pengelolaan konteks kepada anggota tertentu.
   if (cmd === "/veto list" || cmd === "/veto" || cmd.startsWith("/veto ") || cmd === "/unveto" || cmd.startsWith("/unveto ")) {
     if (!fromOwner) {
-      await sock.sendMessage(jid, { text: "Hanya owner yang bisa memberi atau mencabut akses veto." });
+      await deny("❌ Hanya owner yang bisa memberi atau mencabut akses veto.");
       return;
     }
     if (cmd === "/veto list") {
@@ -1064,20 +1336,20 @@ async function runLegacyMessageFlow({
       ? Boolean(senderParticipant?.admin === "admin" || senderParticipant?.admin === "superadmin" || isAdminParticipant(metadata, senderJid))
       : false;
     if (!fromOwner && !hasVeto && !fromGroupAdmin) {
-      await sock.sendMessage(jid, { text: "Hanya owner, admin grup, atau anggota dengan akses veto yang bisa mengelola memori Grad." });
+      await deny("❌ Hanya owner, admin grup, atau anggota dengan akses veto yang bisa mengelola memori Grad.");
       return;
     }
   }
 
   if (cmd === "/clear") {
     groupAgent.clearConversation(jid);
-    await sock.sendMessage(jid, { text: "Percakapan aktif sudah dibersihkan. Memori compact tetap disimpan." });
+    await sock.sendMessage(jid, { text: "Percakapan aktif sudah dibersihkan. Memori dan laci percakapan tetap disimpan (/reset untuk menghapus semuanya)." });
     return;
   }
 
   if (cmd === "/reset") {
     groupAgent.resetGroupContext(jid);
-    await sock.sendMessage(jid, { text: "Konteks percakapan dan seluruh memori Grad untuk grup ini sudah direset." });
+    await sock.sendMessage(jid, { text: "Konteks percakapan, seluruh memori, dan laci percakapan Grad untuk grup ini sudah dihapus." });
     return;
   }
 
@@ -1096,16 +1368,10 @@ async function runLegacyMessageFlow({
   }
 
   // ----- GAME PING-PONG -----
+  // Owner 27 Nov: /start di grup cukup tanda "bot hidup" (reaction ✅), bukan
+  // memulai game ping-pong yang membanjiri grup dengan pesan.
   if (cmd === "/start") {
-    const g = games.get(jid);
-    if (g && g.rally > 0) {
-      await sock.sendMessage(jid, { text: "⚠️ Game masih berjalan! Kirim *pong* untuk memukul, atau /stop." });
-      return;
-    }
-    games.set(jid, { ball: 0, rally: 0, active: true, scores: {} });
-    await sock.sendMessage(jid, {
-      text: `🏓 *GAME PING-PONG DIMULAI!*\n\nBola dilambungkan... 🎾\nSiapa cepat, kirim *pong* untuk memukul!\nKesempatan gagal: 25% per pukulan.`,
-    });
+    await sock.sendMessage(jid, { react: { text: "✅", key: m.key } });
     return;
   }
 
@@ -1193,7 +1459,7 @@ async function runLegacyMessageFlow({
     groupId: jid,
     senderId: senderPhoneVerified ? senderJid : "nomor-tidak-diketahui",
     senderName: m.pushName || senderTag,
-    text: aiDocument && !aiDocument.quoted ? [decoratedText, documentLabel(aiDocument)].filter(Boolean).join(" ") : decoratedText || visual || (aiMedia?.kind === "sticker" ? await stickerHistoryText(m, aiMedia) : aiMedia?.type === "video" ? videoHistoryText(aiMedia) : "[mengirim gambar]"),
+    text: withStickerAudio(aiDocument && !aiDocument.quoted ? [decoratedText, documentLabel(aiDocument)].filter(Boolean).join(" ") : decoratedText || visual || (aiMedia?.kind === "sticker" || unwrapMediaWrappers(m.message)?.stickerMessage ? await stickerHistoryText(m, aiMedia) : aiMedia?.type === "video" ? videoHistoryText(aiMedia) : "[mengirim gambar]")),
     explicitMention,
     replyToBot,
     media: aiMedia,
@@ -1201,6 +1467,90 @@ async function runLegacyMessageFlow({
     audio,
     quotedText: decoratedQuoted,
   });
+}
+
+// Semua bentuk JID pengirim (LID/PN) — kunci suara polling diturunkan dari JID persis.
+function pollActorJids(m, isGroup, chatJid) {
+  const key = m.key || {};
+  return isGroup
+    ? [key.participant, key.participantPn, key.participantAlt, key.senderPn, key.senderAlt]
+    : [chatJid, key.senderPn, key.senderAlt, key.remoteJidAlt];
+}
+
+function notePollVote(m, update, isGroup, chatJid) {
+  try {
+    const result = polls.recordVote({
+      update,
+      voterJids: pollActorJids(m, isGroup, chatJid),
+      voterId: getSenderNumber(m, isGroup, chatJid),
+      voterName: m.pushName || "",
+      messageId: m.key?.id || null,
+      ownJids: [sock?.user?.id, sock?.user?.lid],
+    });
+    if (!result && update?.pollCreationMessageKey?.id && polls.get(update.pollCreationMessageKey.id)) {
+      console.warn("[POLLING] suara tidak bisa dibuka untuk polling", update.pollCreationMessageKey.id);
+    }
+    return result;
+  } catch (error) {
+    console.warn("[POLLING] gagal mencatat suara:", error.message);
+  }
+  return null;
+}
+
+function addressesBot(m, text) {
+  const contextInfo = getContextInfo(m);
+  const mentioned = (contextInfo.mentionedJid || []).map(normalizeJid);
+  return botIdentities().some((id) => mentioned.includes(id)) || isReplyToBot(contextInfo) || groupAgent.textMentionsBotName(text);
+}
+
+async function handleEditedMessage(m, edit, { jid, isGroup, sock: customSock, lifecycle }) {
+  const chat = `…${String(jid).split("@")[0].slice(-3)}`;
+  if (edit.status !== "ok") {
+    if (edit.status !== "not_edit") console.log(`[EDIT] chat=${chat} edit tidak bisa dibuka (${edit.status}, ${edit.format})`);
+    return null;
+  }
+  // Editan punya id sendiri dan mengembalikan centangnya jadi abu-abu: ditandai dibaca lagi, untuk id
+  // editan dan id pesan aslinya. Owner 23 Des: baru SETELAH decider memilih (langsung biru terasa
+  // robot); yang tidak perlu decider (salah ketik, tidak pernah dijawab) diberi jeda baca singkat.
+  // DM orang asing tetap tidak ditandai (mereka memang tidak dibalas).
+  const readable = isGroup || memoryStore.canDirectMessage(getSenderNumber(m, isGroup, jid));
+  if (readable) {
+    groupAgent.trackUnread({ key: { ...m.key, id: edit.targetId } });
+    groupAgent.trackUnread({ key: m.key });
+  }
+  let readDone = false;
+  const readEdit = () => {
+    if (!readable || readDone) return;
+    readDone = true;
+    groupAgent.markRead(customSock || sock, { key: m.key }).catch(() => {});
+  };
+  const readSoon = () => { setTimeout(readEdit, Number(process.env.EDIT_READ_DELAY_MS ?? 1_500)).unref?.(); };
+  const record = messageEdits.getRecord(jid, edit.targetId);
+  const synthetic = { ...m, key: { ...m.key, id: edit.targetId }, message: edit.message };
+  const addressedNow = isGroup && addressesBot(synthetic, getText(synthetic));
+  // Edit biasa: Grad tahu isi barunya (baris baru di riwayat), tapi tidak dipancing membalas.
+  if (!addressedNow || record?.addressed || !record) {
+    const senderId = getSenderNumber(m, isGroup, jid);
+    const noted = groupAgent.noteMessageChange(isGroup ? jid : `dm:${memoryStore.normalizePhone(senderId)}`, { type: "edit", messageId: edit.targetId, senderId, participant: m.key.participant, senderName: m.pushName, text: getText(synthetic) });
+    if (noted) {
+      console.log(`[EDIT] chat=${chat} isi baru dicatat di riwayat`);
+      // Sudah dijawab Grad → balasannya dikoreksi di tempat, tanpa pesan baru (berjalan di belakang).
+      groupAgent.correctAfterEdit({ historyKey: isGroup ? jid : `dm:${memoryStore.normalizePhone(senderId)}`, chatId: isGroup ? jid : `${memoryStore.normalizePhone(senderId)}@s.whatsapp.net`, isDm: !isGroup, messageId: edit.targetId, noted, sock: customSock || sock, onDecided: readEdit })
+        .then(readSoon)
+        .catch((error) => { console.warn("[EDIT] koreksi balasan gagal:", String(error.message).slice(0, 150)); readSoon(); });
+    } else {
+      readSoon();
+    }
+  }
+  // Pesan asli tidak dikenal (mis. dari sebelum restart) → tidak diproses, supaya pesan yang
+  // sudah dijawab tidak dijawab dua kali.
+  if (!record || record.addressed || !addressedNow) {
+    console.log(`[EDIT] chat=${chat} pesan diedit dilewati (${!record ? "asli_tak_dikenal" : record.addressed ? "sudah_memanggil" : "tanpa_panggilan"}, ${edit.format})`);
+    return null;
+  }
+  console.log(`[EDIT] chat=${chat} edit menambah panggilan ke Grad → diproses (${edit.format})`);
+  messageEdits.noteIncoming({ chatJid: jid, id: edit.targetId, addressed: true });
+  return dispatchInboundMessage(synthetic, { sock: customSock, lifecycle });
 }
 
 async function dispatchInboundMessage(m, {
@@ -1217,6 +1567,57 @@ async function dispatchInboundMessage(m, {
   const isGroup = jid.endsWith("@g.us");
   const text = getText(m);
   const isAllowedGroup = isGroup && data.allowedGroups.includes(jid);
+  if (!isGroup || isAllowedGroup) {
+    // Pesan diedit: diproses ulang hanya bila editnya MENAMBAH panggilan ke Grad
+    // (tag/reply/nama) yang belum ada di pesan aslinya; edit lain cukup dilewati.
+    // Pesan ditarik pengirimnya → ikut hilang dari laci percakapan.
+    const revoked = unwrapMediaWrappers(m.message)?.protocolMessage;
+    if (revoked && Number(revoked.type) === 0 && revoked.key?.id) {
+      const senderId = getSenderNumber(m, isGroup, jid);
+      const historyKey = isGroup ? jid : `dm:${memoryStore.normalizePhone(senderId)}`;
+      const removed = groupAgent.chatArchive.deleteMessage(historyKey, revoked.key.id);
+      const noted = groupAgent.noteMessageChange(historyKey, { type: "delete", messageId: revoked.key.id, senderId, participant: m.key.participant, senderName: m.pushName });
+      console.log(`[HAPUS] chat=…${String(jid).split("@")[0].slice(-3)} pesan ditarik: laci=${removed ? "dihapus" : "tidak ada"} riwayat=${noted ? "dicatat" : "tidak ada"}`);
+      return null;
+    }
+    const edit = messageEdits.parseEdit({ chatJid: jid, message: unwrapMediaWrappers(m.message), editorJids: pollActorJids(m, isGroup, jid) });
+    if (edit) return handleEditedMessage(m, edit, { jid, isGroup, sock: customSock, lifecycle: customLifecycle });
+    // DM orang asing tidak ditandai dibaca (mereka memang tidak dibalas); DM lain ditandai di direct-agent.
+    if (isGroup) groupAgent.trackUnread(m, { withTimer: true, sock: activeSock });
+    messageEdits.noteIncoming({ chatJid: jid, id: m.key.id, message: m.message, actors: pollActorJids(m, isGroup, jid), addressed: !isGroup || addressesBot(m, text) });
+  }
+  // Polling: suara (pollUpdateMessage) hanya dicatat untuk rekap, tidak dievaluasi Grad;
+  // polling baru dicatat beserta kuncinya lalu lanjut sebagai pesan biasa "[polling: …]".
+  if (!isGroup || isAllowedGroup) {
+    const content = unwrapMediaWrappers(m.message) || {};
+    if (content.pollUpdateMessage) {
+      // Diagnosis suara Grad yang tidak muncul: bentuk pesan suara dari HP (nama field saja).
+      const shape = (value) => (value && typeof value === "object" && !Buffer.isBuffer(value) && !(value instanceof Uint8Array) ? Object.keys(value).filter((k) => value[k] != null) : []);
+      console.log(`[POLLING] bentuk suara masuk: atas=${shape(m.message).join(",")} vote=${shape(content.pollUpdateMessage).join(",")} key=${shape(content.pollUpdateMessage.pollCreationMessageKey).join(",")} ctx=${shape(m.message.messageContextInfo).join(",")}`);
+      const voted = notePollVote(m, content.pollUpdateMessage, isGroup, jid);
+      // Suara member dicatat ke riwayat atas nama pemilih (owner 28 Nov: Grad perlu tahu siapa
+      // memilih apa), TANPA memanggil Decider/GLM: suara cuma klik, jadi tidak boleh memicu
+      // panggilan model (cegah spam). Klik beruntun satu orang digabung sampai tenang
+      // (polls.noteVoteActivity) lalu jadi satu baris; Grad membacanya di pesan berikutnya.
+      if (voted && !voted.own) {
+        const voterPhone = getSenderNumber(m, isGroup, jid);
+        if (isGroup || memoryStore.canDirectMessage(voterPhone)) {
+          polls.noteVoteActivity({
+            poll: voted.poll,
+            voterId: voterPhone,
+            options: voted.options,
+            context: { historyKey: isGroup ? jid : `dm:${memoryStore.normalizePhone(voterPhone)}`, sender: m.pushName || phoneIdentity(voterPhone) },
+          });
+        }
+      }
+      return null;
+    }
+    if (polls.pollFromMessage(m.message)) {
+      polls.register({ chatId: jid, scope: isGroup ? jid : `${getSenderNumber(m, false, jid)}@s.whatsapp.net`, key: m.key, message: m.message, creatorJids: pollActorJids(m, isGroup, jid), creatorName: m.pushName || "" });
+    }
+  } else if (unwrapMediaWrappers(m.message)?.pollUpdateMessage) {
+    return null;
+  }
   let earlyMedia = null;
   if (!text) {
     if (isGroup && !isAllowedGroup) return null;
@@ -1224,7 +1625,16 @@ async function dispatchInboundMessage(m, {
     // Stiker tetap dicatat koleksi walau unduhan untuk AI gagal; voice note
     // diproses "telinga" Grad di runLegacyMessageFlow.
     const content = unwrapMediaWrappers(m.message) || {};
-    if (!earlyMedia && !content.stickerMessage && !content.audioMessage && !documentMeta(content.documentMessage)) return null;
+    if (!earlyMedia && !content.stickerMessage && !content.audioMessage && !documentMeta(content.documentMessage)) {
+      // Jenis pesan yang belum dikenali (mis. format polling baru) tercatat namanya saja.
+      const kinds = Object.keys(content).filter((k) => content[k] != null && !["messageContextInfo", "senderKeyDistributionMessage"].includes(k));
+      if (!kinds.length || !kinds.every((k) => ["protocolMessage", "reactionMessage"].includes(k))) {
+        // Kenapa: stiker beraudio (WA baru) hilang tanpa jejak; ringkas bentuk pesannya (tanpa url/kunci/isi) untuk diagnosis.
+        const shape = (v) => Object.fromEntries(Object.entries(v || {}).filter(([k, x]) => x != null && !/url|path|key|sha|enc|secret|caption|text|thumbnail|jpeg/i.test(k) && (typeof x !== "object" || (!Buffer.isBuffer(x) && !(x instanceof Uint8Array)))).map(([k, x]) => [k, typeof x === "object" ? shape(x) : x]));
+        console.log(`[PESAN] jenis tidak dikenali dilewati: ${kinds.join(",") || "(kosong)"} stub=${m.messageStubType ?? "-"} bentuk=${JSON.stringify(shape(content)).slice(0, 600)}`);
+      }
+      return null;
+    }
   }
 
   // identitas pengirim
@@ -1307,7 +1717,7 @@ async function dispatchInboundMessage(m, {
 
     if (!fromOwner && !hasVeto && !fromGroupAdmin) {
       if (!currentLifecycle.isShadow() && activeSock) {
-        await activeSock.sendMessage(jid, { text: "Hanya owner, admin grup, atau anggota dengan akses veto yang bisa mengelola memori Grad." });
+        await denyCommand({ sock: activeSock, jid, isGroup, key: m.key, senderId: senderJid, phoneVerified: senderPhoneVerified, text: "❌ Hanya owner, admin grup, atau anggota dengan akses veto yang bisa mengelola memori Grad." });
       }
       return { status: "unauthorized_epoch_bump", handled: true };
     }
@@ -1320,12 +1730,12 @@ async function dispatchInboundMessage(m, {
     if (cmd === "/clear") {
       groupAgent.clearConversation(jid);
       if (activeSock) {
-        await activeSock.sendMessage(jid, { text: "Percakapan aktif sudah dibersihkan. Memori compact tetap disimpan." });
+        await activeSock.sendMessage(jid, { text: "Percakapan aktif sudah dibersihkan. Memori dan laci percakapan tetap disimpan (/reset untuk menghapus semuanya)." });
       }
     } else {
       groupAgent.resetGroupContext(jid);
       if (activeSock) {
-        await activeSock.sendMessage(jid, { text: "Konteks percakapan dan seluruh memori Grad untuk grup ini sudah direset." });
+        await activeSock.sendMessage(jid, { text: "Konteks percakapan, seluruh memori, dan laci percakapan Grad untuk grup ini sudah dihapus." });
       }
     }
     return { status: "epoch_bumped", epoch: newEpoch, handled: true };

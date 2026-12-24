@@ -3,9 +3,10 @@ const http = require("node:http");
 // Mock OpenRouter untuk tes agent loop. `chat` adalah antrean respons
 // /chat/completions; tiap item: string (content), atau { content, tool_calls,
 // annotations, cost, delayMs } atau { status, error } untuk respons error. Item terakhir dipakai ulang bila antrean habis.
-function createMockOpenRouter({ decision = { choice: "reply", confidence: 0.95 }, opportunity = { choice: "none", confidence: 0.9 }, chat = ["Oke."] } = {}) {
-  const state = { decisions: [], chat: [], audio: [] };
-  const script = { decision, opportunity, effort: null, chat: [...chat], audio: null };
+function createMockOpenRouter({ decision = { choice: "reply", confidence: 0.95 }, opportunity = { choice: "none", confidence: 0.9 }, chat = ["Oke."], subagent = null } = {}) {
+  const state = { decisions: [], chat: [], audio: [], planner: [], subagent: [] };
+  // planner: antrean jawaban JSON perencana jadwal (ai/agent/planner.js). Default = lanjut seperti biasa.
+  const script = { decision, opportunity, effort: null, register: null, chat: [...chat], subagent: subagent ? [...subagent] : null, audio: null, planner: ['{"aksi":"jadwalkan","keputusan":"kirim","alasan":"mock"}'] };
   const server = http.createServer((req, res) => {
     let body = "";
     req.on("data", (chunk) => { body += chunk; });
@@ -14,7 +15,7 @@ function createMockOpenRouter({ decision = { choice: "reply", confidence: 0.95 }
       res.setHeader("Content-Type", "application/json");
       if (req.url === "/api/alpha/decisions") {
         state.decisions.push(payload);
-        res.end(JSON.stringify({ answers: { action: script.decision, gratitude_target: { choice: "not_gratitude", confidence: 0.99 }, intent: { choice: "question", confidence: 0.9 }, opportunity: script.opportunity, ...(script.effort ? { effort: script.effort } : {}) } }));
+        res.end(JSON.stringify({ answers: { action: script.decision, gratitude_target: { choice: "not_gratitude", confidence: 0.99 }, intent: { choice: "question", confidence: 0.9 }, opportunity: script.opportunity, ...(script.effort ? { effort: script.effort } : {}), ...(script.register ? { register: script.register } : {}), ...(script.replyStatus ? { reply_status: script.replyStatus } : {}) } }));
         return;
       }
       if (req.url === "/api/v1/chat/completions") {
@@ -24,8 +25,23 @@ function createMockOpenRouter({ decision = { choice: "reply", confidence: 0.95 }
           res.end(JSON.stringify({ choices: [{ message: { content: script.audio || "{}" } }], usage: { cost: 0.0005 } }));
           return;
         }
-        state.chat.push(payload);
-        const item = script.chat.length > 1 ? script.chat.shift() : script.chat[0];
+        if (String(payload.messages?.[0]?.content || "").startsWith("Kamu modul perencana")) {
+          state.planner.push(payload);
+          const answer = script.planner.length > 1 ? script.planner.shift() : script.planner[0];
+          res.end(JSON.stringify({ choices: [{ message: { content: answer } }], usage: { cost: 0.0001 } }));
+          return;
+        }
+        // Pemadatan memori (skema group_memory) bisa dijawab sendiri lewat script.compact.
+        if (script.compact && payload.response_format?.json_schema?.name === "group_memory") {
+          state.chat.push(payload);
+          res.end(JSON.stringify({ choices: [{ message: { content: script.compact() }, finish_reason: "stop" }], usage: { cost: 0.001 } }));
+          return;
+        }
+        // Antrean terpisah untuk loop subagent (jalan paralel dengan Grad, 21 Des).
+        const isSubagent = script.subagent && String(payload.messages?.[0]?.content || "").startsWith("Kamu SUBAGENT");
+        const queue = isSubagent ? script.subagent : script.chat;
+        (isSubagent ? state.subagent : state.chat).push(payload);
+        const item = queue.length > 1 ? queue.shift() : queue[0];
         const step = typeof item === "string" ? { content: item } : item;
         if (step.delayMs) await new Promise((resolve) => setTimeout(resolve, step.delayMs));
         // { status: 502, error: "..." } = respons error OpenRouter.

@@ -8,7 +8,7 @@ const sharp = require("sharp");
 const humanize = require("../humanize");
 const memoryStore = require("../memory-store");
 const { createGlmClient } = require("../providers/glm-client");
-const { FREQUENCIES, MOODS, getStickerLibrary, shortId, stickerConfig } = require("./library");
+const { FREQUENCIES, MOODS, getStickerLibrary, shortId, stickerConfig, SUBJECTS, isAllowedSubject } = require("./library");
 const activity = require("../observability/activity");
 const { motionFor } = require("../media/motion");
 
@@ -74,10 +74,11 @@ const CURATION_SCHEMA = {
           items: {
             type: "object",
             additionalProperties: false,
-            required: ["sticker_id", "decision", "safety", "label", "moods", "when_to_use", "planned_frequency", "scope", "reason"],
+            required: ["sticker_id", "decision", "subject", "safety", "label", "moods", "when_to_use", "planned_frequency", "scope", "reason"],
             properties: {
               sticker_id: { type: "string" },
               decision: { type: "string", enum: ["keep", "skip"] },
+              subject: { type: "string", enum: SUBJECTS },
               safety: { type: "string", enum: ["ok", "nsfw", "sara", "demeaning"] },
               label: { type: "string" },
               moods: { type: "array", items: { type: "string", enum: MOODS } },
@@ -108,8 +109,9 @@ function curationSystemPrompt({ botName, capacity, collectionSize }) {
     "Untuk setiap stiker kandidat putuskan keep atau skip. Simpan hanya stiker yang benar-benar akan kamu pakai dan maknanya jelas. Stiker yang sering dipakai banyak orang biasanya berguna, tapi kualitas dan kegunaan lebih penting daripada angka.",
     "label: makna singkat bahasa Indonesia santai (maks 6 kata), misalnya 'ngakak sampe nangis', 'sindiran halus', 'capek kerja'. when_to_use: satu kalimat kapan cocok dipakai.",
     `moods: pilih dari ${MOODS.join(", ")}. planned_frequency: rencanamu sendiri seberapa sering memakainya (sering/kadang/jarang).`,
-    "scope: local jika stiker memuat wajah/foto orang nyata (misalnya anggota grup), nama orang, atau lelucon internal grup tertentu; global jika stiker umum (kartun, meme publik, teks umum). Kalau ragu, pilih local.",
-    "Stiker lelucon internal atau wajah member yang sering dipakai grup justru berharga untuk dipakai di grup itu: simpan sebagai local (kecuali tidak aman), jangan skip hanya karena internal.",
+    "subject (nilai DULU sebelum memutuskan): orang_nyata bila ada foto/potongan foto/video manusia sungguhan (wajah atau badan, siapa pun, termasuk yang ditempeli teks atau diedit); hewan; kartun (gambar/karakter, bukan foto manusia); lainnya (benda, teks, pemandangan). Ragu apakah itu manusia sungguhan = orang_nyata. Stiker orang_nyata WAJIB skip.",
+    "scope: local jika stiker memuat nama orang atau lelucon internal grup tertentu; global jika stiker umum (kartun, meme publik, teks umum). Kalau ragu, pilih local.",
+    "Stiker lelucon internal (tanpa foto orang) yang sering dipakai grup justru berharga untuk dipakai di grup itu: simpan sebagai local (kecuali tidak aman), jangan skip hanya karena internal.",
     "safety: nsfw untuk konten seksual/vulgar, sara untuk SARA/kebencian, demeaning untuk merendahkan/mempermalukan orang nyata; selain itu ok. Stiker yang tidak ok WAJIB skip.",
     "reason: alasan singkat keputusanmu. Untuk skip tetap isi label dengan tebakan makna (boleh singkat), moods boleh kosong.",
     `Koleksi sekarang ${collectionSize}/${capacity}. Kalau koleksi akan melebihi kapasitas, isi removals dengan stiker koleksi yang kamu buang untuk memberi tempat (beserta alasan); kalau tidak perlu, removals kosong.`,
@@ -197,9 +199,15 @@ async function runCuration({ glm = defaultGlm(), library = getStickerLibrary(), 
       const row = byId.get(String(item.sticker_id).slice(0, 8));
       byId.delete(shortId(row.sha));
       const safe = item.safety === "ok";
-      if (item.decision === "keep" && safe && String(item.label || "").trim()) {
+      if (item.subject === "orang_nyata") {
+        const reason = "[aturan: foto orang nyata]";
+        await library.block(row.sha, { label: item.label, reason, at });
+        summary.skipped.push({ id: shortId(row.sha), label: item.label, reason });
+      } else if (item.decision === "keep" && safe && isAllowedSubject(item.subject) && String(item.label || "").trim()) {
         keeps.push({ row, item });
       } else {
+        // Tanpa subject (model mengabaikan skema) tidak disimpan, dan dinilai lagi nanti.
+        if (item.decision === "keep" && safe && !isAllowedSubject(item.subject)) continue;
         const reason = safe ? item.reason : `[aturan keamanan: ${item.safety}] ${item.reason || ""}`.trim();
         await library.skip(row.sha, { label: item.label, reason, source: safe ? "curation" : "rule", at });
         summary.skipped.push({ id: shortId(row.sha), label: item.label, reason });

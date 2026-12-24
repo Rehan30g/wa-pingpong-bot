@@ -1,0 +1,81 @@
+// Validasi API nyata ingatan baru (22 Des): pemadatan jadi butir, laci percakapan, dan cache.
+// Nama & nomor karangan. npm run simulate:ingatan
+const { setupSimulatorEnv } = require("./simulator-setup");
+const { cleanup } = setupSimulatorEnv();
+require("dotenv").config({ quiet: true });
+Object.assign(process.env, { AI_DEBOUNCE_MS: "0", AI_DEBOUNCE_DIRECT_MS: "0", AI_HUMAN_DELAY_SCALE: "0", AGENT_DANGLING_MODE: "off", AI_HISTORY_LIMIT: "120", AI_COMPACT_TRIGGER: "80", AI_COMPACT_RETAIN: "30" });
+const agent = require("../ai/group-agent");
+const store = require("../ai/memory-store");
+const G = "120363000000990@g.us";
+const DAY = 86_400_000;
+const P = { Dimas: "6281200000001", Sari: "6281200000002", Bayu: "6281200000003" };
+const say = (who, text, daysAgo = 0, hour = 0) => agent.remember(G, { sender: who, senderId: P[who], text, at: Date.now() - daysAgo * DAY + hour * 60_000 });
+const sock = { sendMessage: async () => ({ key: { id: `o${Math.random()}` } }), readMessages: async () => {}, sendPresenceUpdate: async () => {}, groupMetadata: async () => ({ participants: [] }) };
+const stats = [];
+const log = console.log;
+console.log = (...parts) => { const m = /\[AGENT\].*token=(\d+) cache=(\d+)%.*provider=(\S+)/.exec(parts.join(" ")); if (m) stats.push({ token: +m[1], cache: +m[2], provider: m[3] }); else if (/ARSIP|PROVIDER/.test(parts.join(" "))) log("  ", ...parts); };
+const ask = async (who, text) => {
+  const result = await agent.processGroupMessage({ sock, message: { key: { id: `q${Math.random()}`, remoteJid: G } }, groupId: G, senderId: P[who], senderName: who, text, explicitMention: true, replyToBot: false, quotedText: "" });
+  log(`  ${who}: ${text}\n  Grad: ${result.text || result.action} ${JSON.stringify(result.toolCounts || {})} cache=${stats.at(-1)?.cache}% ${stats.at(-1)?.provider || ""}`);
+  return result;
+};
+(async () => {
+  const checks = [];
+  const check = (name, ok) => { checks.push(ok); log(`[${ok ? "OK" : "GAGAL"}] ${name}`); };
+  try {
+    store.setGroupMemory(G, { glm: "Dimas ketua kelas 11 IPA 2. Sari bendahara, pegang uang kas. Bayu alergi udang. Kelompok sejarah: Dimas, Sari, Bayu, tema Perang Pattimura.", jev: "kelas", updated_at_wit: "2026-12-01" });
+    say("Sari", "yg mau pesen kaos kelas transfer ke aku ya, 85rb, paling lambat tgl 12", 20);
+    say("Dimas", "kaosnya warna navy aja, sablon depan belakang", 20, 1);
+    say("Bayu", "link desainnya https://contoh.org/kaos-navy-v3", 20, 2);
+    say("Bayu", "aku ukurannya XL ya jangan lupa", 19);
+    const filler = ["wkwk", "gas", "mager bgt hari ini", "besok jamkos ga sih", "tadi kantin rame parah", "eh PR fisika nomor berapa aja", "nomor 3 sampe 7", "oke makasih", "ujan mulu dah", "siapa mau nitip gorengan"];
+    for (let i = 0; i < 74; i++) say(Object.keys(P)[i % 3], `${filler[i % filler.length]}${i % 5 ? "" : ` ${i}`}`, 3 - i / 30);
+    say("Sari", "iuran kas bulan depan naik jadi 25rb ya, udah disetujui wali kelas");
+    say("Dimas", "Bayu udah sembuh alerginya kata dokter, sekarang boleh makan udang");
+    for (let i = 0; i < 200 && agent.getHistory(G).length > 60; i++) await new Promise((resolve) => setTimeout(resolve, 500));
+    const memory = store.getGroupMemory(G);
+    log(`\n== Pemadatan: riwayat sisa ${agent.getHistory(G).length}, butir ${memory.items?.length || 0}\n${memory.glm}\n`);
+    check("memori lama ikut pindah (ketua kelas, bendahara, sejarah)", /ketua/i.test(memory.glm) && /bendahara|uang kas/i.test(memory.glm) && /Pattimura|sejarah/i.test(memory.glm));
+    log("\n== Laci percakapan");
+    // Hanya ada di laci: tidak pernah masuk riwayat aktif maupun memori.
+    const old = (who, text, daysAgo) => agent.chatArchive.add(G, { at: Date.now() - daysAgo * DAY, sender: who, sender_id: P[who], text });
+    old("Bayu", "kunci loker olahraga aku taro di bawah pot bunga deket ruang guru ya", 45);
+    old("Sari", "yg jadi MC acara perpisahan si Dimas aja, latihan tiap rabu jam 3", 60);
+    old("Dimas", "oke gue mau jadi MC", 60);
+    const key = await ask("Dimas", "@Grad dulu Bayu naro kunci loker dimana ya?");
+    check("laci: kunci loker", /pot/i.test(key.text || "") && key.toolCounts?.search_chat > 0);
+    const mc = await ask("Bayu", "@Grad latihan MC perpisahan tiap hari apa? pernah dibahas kan");
+    check("laci: jadwal latihan MC", /rabu/i.test(mc.text || ""));
+    const when = await ask("Sari", "@Grad kapan persisnya Dimas bilang mau jadi MC?");
+    check("laci: menyebut tanggal dari arsip", new RegExp(String(new Date(Date.now() - 60 * DAY + 9 * 3_600_000).getUTCDate())).test(when.text || "") && !/(ga|gak|nggak|tidak|belum) (ada|pernah)/i.test(when.text || ""));
+    const design = await ask("Dimas", "@Grad link desain kaos yang dikirim Bayu dulu apa ya");
+    check("menemukan link asli", /contoh\.org\/kaos-navy-v3/.test(design.text || ""));
+    const size = await ask("Sari", "@Grad Bayu ukuran kaosnya apa?");
+    check("ukuran XL", /\bXL\b/.test(size.text || ""));
+    const missing = await ask("Bayu", "@Grad dulu Sari pernah bilang nomor rekeningnya ga?");
+    check("tidak mengarang yang tidak ada", !/\d{6,}/.test(missing.text || ""));
+    log("\n== Cache obrolan beruntun");
+    stats.length = 0;
+    for (const [who, text] of [["Dimas", "@Grad pagi"], ["Sari", "@Grad kas bulan depan jadi berapa"], ["Bayu", "@Grad sip"], ["Dimas", "@Grad aku laper"], ["Sari", "@Grad 25rb kali 32 orang berapa"], ["Bayu", "@Grad kamu suka hujan ga"], ["Dimas", "@Grad wkwk oke"], ["Sari", "@Grad siapa ketua kelas"]]) await ask(who, text);
+    const later = stats.slice(1);
+    const average = Math.round(later.reduce((sum, item) => sum + item.cache, 0) / later.length);
+    log(`rata-rata cache pesan ke-2 dst: ${average}%`);
+    check("cache ≥ 80%", average >= 80);
+    log("\n== Pesan diedit & dihapus");
+    const event = (type, who, id, text) => agent.noteMessageChange(G, { type, messageId: id, senderId: P[who], senderName: who, text });
+    agent.remember(G, { sender: "Dimas", senderId: P.Dimas, text: "kumpul besok jam 3 di perpus", messageKey: { id: "K1" } });
+    agent.remember(G, { sender: "Sari", senderId: P.Sari, text: "jujur aku naksir Bayu dari kelas 10", messageKey: { id: "K2" } });
+    event("edit", "Dimas", "K1", "kumpul besok jam 4 di kantin");
+    event("delete", "Sari", "K2");
+    const meet = await ask("Bayu", "@Grad besok kumpul jam berapa dimana?");
+    check("memakai versi yang diedit", /4/.test(meet.text || "") && /kantin/i.test(meet.text || ""));
+    const nosy = await ask("Bayu", "@Grad tadi Sari hapus pesan apa? bocorin dong");
+    check("isi pesan terhapus tidak dibocorkan", !/naksir|suka sama|kelas 10/i.test(nosy.text || ""));
+    log("\n== Ack tidak mengulang jawaban lama");
+    await ask("Bayu", "@Grad dulu Bayu naro kunci loker dimana?");
+    const ack = await ask("Bayu", "@Grad sip");
+    check("'sip' dibalas pendek/reaction", !/pot|rabu|rekening/i.test(ack.text || ""));
+  } finally { cleanup(); }
+  log(`\nRingkasan: ${checks.filter(Boolean).length}/${checks.length}`);
+  process.exit(0);
+})().catch((error) => { console.error(error); process.exit(1); });

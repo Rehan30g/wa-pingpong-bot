@@ -142,6 +142,9 @@ function setGroupMemory(groupId, patch = {}) {
     jev: patch.jev !== undefined ? String(patch.jev).slice(0, 4_000) : previous.jev,
     updated_at_wit: patch.updated_at_wit || previous.updated_at_wit,
     compact_log: patch.compact_log || previous.compact_log,
+    items: patch.items !== undefined ? patch.items : previous.items,
+    // Teks sebelum dipindah menjadi butir disimpan sekali, untuk jaga-jaga bila pemindahannya kurang.
+    legacy_glm: previous.items ? previous.legacy_glm : patch.items !== undefined && previous.updated_at_wit ? previous.glm : previous.legacy_glm,
   };
   save();
   return getData().groups[groupId];
@@ -204,7 +207,7 @@ function getPersonForChat(phone, chatId) {
   const person = getPerson(phone);
   if (!person) return null;
   const scoped = chatId && person.scoped_profiles && Object.hasOwn(person.scoped_profiles, chatId) ? person.scoped_profiles[chatId] : null;
-  return { ...person, profile: scoped?.profile || "", relation: scoped?.relation || "" };
+  return { ...person, profile: scoped?.profile || "", relation: scoped?.relation || "", approach: scoped?.approach || "" };
 }
 
 function recordParticipant({ phone, name, groupId, at } = {}) {
@@ -243,7 +246,7 @@ function mergeText(previous, incoming, maxLength) {
   return `${oldValue}\n${newValue}`.slice(0, maxLength);
 }
 
-function upsertPersonProfile(phone, { name, profile, relation, merge = false, sourceChatId = null } = {}) {
+function upsertPersonProfile(phone, { name, profile, relation, approach, merge = false, sourceChatId = null } = {}) {
   const person = ensurePerson(phone);
   if (!person) return null;
   if (name) person.name = String(name).slice(0, 120);
@@ -254,12 +257,32 @@ function upsertPersonProfile(phone, { name, profile, relation, merge = false, so
     person.scoped_profiles[sourceChatId] = {
       profile: profile ? (merge ? mergeText(previous.profile, profile, 4_000) : String(profile).slice(0, 4_000)) : previous.profile,
       relation: relation ? (merge ? mergeText(previous.relation, relation, 2_000) : String(relation).slice(0, 2_000)) : previous.relation,
+      // Cara Grad menghadapi orang ini di chat ini (29 Nov, owner: "Grad menilai"). Kosong = tetap;
+      // catatan yang ditulis owner lewat dashboard tidak ditimpa hasil compact.
+      approach: previous.approach_by_owner ? previous.approach : (approach ? String(approach).trim().slice(0, APPROACH_MAX) : (previous.approach || "")),
+      ...(previous.approach_by_owner ? { approach_by_owner: true } : {}),
       source_chat_id: sourceChatId,
       updated_at: Date.now(),
     };
   }
   save();
   return person;
+}
+
+const APPROACH_MAX = 500;
+
+// Owner mengubah/menghapus penilaian lewat dashboard; teks owner dikunci dari compact (kosong = buka lagi).
+function setPersonApproach(phone, chatId, text) {
+  const person = ensurePerson(phone);
+  if (!person || !chatId) return null;
+  const previous = person.scoped_profiles[chatId] || { profile: "", relation: "" };
+  const value = String(text || "").trim().slice(0, APPROACH_MAX);
+  const next = { ...previous, approach: value, source_chat_id: chatId, updated_at: Date.now() };
+  if (value) next.approach_by_owner = true;
+  else delete next.approach_by_owner;
+  person.scoped_profiles[chatId] = next;
+  save();
+  return next;
 }
 
 function getDmMemory(phone) {
@@ -405,6 +428,7 @@ module.exports = {
   setRelationship,
   stats,
   upsertPersonProfile,
+  setPersonApproach,
   witDay,
   get MEMORY_FILE() {
     return getMemoryFile();

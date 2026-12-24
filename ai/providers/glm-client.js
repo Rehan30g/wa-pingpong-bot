@@ -1,5 +1,6 @@
 const { createOpenRouterClient, OpenRouterError } = require("./openrouter-client");
 const providerPicker = require("./provider-picker");
+const { chatProvider, nanogptConfig } = require("./llm-provider");
 
 function sanitizeVideoParts(messages, supportsVideoDataUrl = false) {
   if (supportsVideoDataUrl || !Array.isArray(messages)) return messages;
@@ -38,10 +39,17 @@ function sanitizeVideoParts(messages, supportsVideoDataUrl = false) {
 // StreamLake fp8 termurah di antara yang cepat (±$0,00017/panggilan, 1,1–2,2 dtk).
 const DEFAULT_PROVIDER_TIERS = {
   fast: "together,io-net/fp8,friendli,deepinfra/fp4",
-  balanced: "streamlake/fp8,together,deepinfra/fp4",
-};
+  balanced: "streamlake/fp8,together,deepinfra/fp4", ttft: "latency", tps: "throughput" };
 
+// ttft/tps: cadangan otomatis OpenRouter pun tidak boleh jatuh ke provider ≥ $1 per juta output.
 function providerPreference(tier, live = null) {
+  const preference = basePreference(tier, live);
+  if (!preference || !["ttft", "tps"].includes(tier)) return preference;
+  const maxOut = Number(process.env.GLM_PROVIDER_MAX_OUTPUT_PRICE) || 1;
+  return { ...preference, max_price: { completion: Number((maxOut - 0.001).toFixed(3)) } };
+}
+
+function basePreference(tier, live = null) {
   if (!tier) return null;
   const key = `GLM_PROVIDER_${String(tier).toUpperCase()}`;
   let raw = String(process.env[key] ?? "").trim() || "auto";
@@ -60,7 +68,12 @@ function createGlmClient(options = {}) {
   const defaultModel = options.model || process.env.CHAT_MODEL || "z-ai/glm-5.3-flash";
   const defaultReasoningEffort = options.reasoningEffort || process.env.GLM_REASONING_EFFORT || "low";
   const defaultSupportsVideo = options.supportsVideoDataUrl ?? (process.env.AI_PROVIDER_SUPPORTS_VIDEO === "true");
-  const openrouterClient = options.client || createOpenRouterClient(options);
+  // Klien suntikan (tes) selalu dipakai apa adanya. Selain itu, bila LLM utama lewat
+  // NanoGPT, key & base URL OpenRouter dari pemanggil diabaikan untuk klien ini.
+  const useNano = !options.client && chatProvider() === "nanogpt";
+  const openrouterClient = options.client || createOpenRouterClient(useNano
+    ? { ...options, ...nanogptConfig(), proxyUrl: process.env.NANOGPT_PROXY_URL || "" }
+    : options);
   const fetchProviderStats = async (model) => {
     const response = await openrouterClient.httpClient.get(`/api/v1/models/${model}/endpoints`, { timeout: 10_000 });
     return response.data?.data?.endpoints || [];
@@ -77,6 +90,9 @@ function createGlmClient(options = {}) {
     reasoningEffort = defaultReasoningEffort,
     supportsVideoDataUrl = defaultSupportsVideo,
     tier = null,
+    // Cache prompt hanya berlaku di provider yang sama: chat ini tetap di provider terakhirnya
+    // selama cache-nya masih hangat, walau peringkat kecepatan sedikit berubah.
+    affinity = null,
     signal,
   }) {
     if (!Array.isArray(messages) || messages.length === 0) {
@@ -100,8 +116,11 @@ function createGlmClient(options = {}) {
       payload.max_tokens = maxTokens;
     }
 
-    if (Array.isArray(tools) && tools.length > 0) {
-      payload.tools = tools;
+    // Server tool OpenRouter (openrouter:web_search) tidak dikenal NanoGPT; di mode
+    // NanoGPT web search sudah jadi function tool biasa (lihat ai/agent/tools.js).
+    const sendTools = Array.isArray(tools) && useNano ? tools.filter((tool) => !String(tool?.type || "").startsWith("openrouter:")) : tools;
+    if (Array.isArray(sendTools) && sendTools.length > 0) {
+      payload.tools = sendTools;
       payload.tool_choice = toolChoice || "auto";
     }
 
@@ -109,13 +128,17 @@ function createGlmClient(options = {}) {
       payload.response_format = responseFormat;
     }
 
-    const provider = providerPreference(tier, { model, fetchEndpoints: fetchProviderStats });
+    // Urutan provider hanya bermakna di OpenRouter.
+    const provider = useNano ? null : providerPreference(tier, { model, fetchEndpoints: fetchProviderStats });
+    const stickKey = affinity && provider?.order ? `${model}|${tier}|${affinity}` : null;
+    if (stickKey) provider.order = providerPicker.stickyOrder(stickKey, provider.order);
     if (provider) payload.provider = provider;
 
     const response = await openrouterClient.post("/api/v1/chat/completions", payload, signal ? { signal } : undefined);
     const latencyMs = Date.now() - start;
     // Belajar dari kenyataan: provider di depan yang dilewati (429/error) diturunkan sementara.
     if (provider?.order && response?.provider) providerPicker.noteServed(provider.order, response.provider, Date.now(), model);
+    if (stickKey && response?.provider) providerPicker.noteSticky(stickKey, provider.order, response.provider, latencyMs);
 
     if (!response || typeof response !== "object") {
       throw new OpenRouterError("Respons GLM bukan objek JSON valid", {
@@ -168,6 +191,8 @@ function createGlmClient(options = {}) {
     const promptTokens = response.usage?.prompt_tokens || 0;
     const completionTokens = response.usage?.completion_tokens || 0;
     const totalTokens = response.usage?.total_tokens || (promptTokens + completionTokens);
+    // Token prompt yang dibaca dari cache provider (format OpenAI; Anthropic-style sebagai cadangan).
+    const cachedTokens = response.usage?.prompt_tokens_details?.cached_tokens || response.usage?.cache_read_input_tokens || 0;
 
     // Estimasi biaya (GLM 5.3 Flash: prompt $0.15/1M, completion $0.50/1M)
     const cost = Number.isFinite(response.usage?.cost)
@@ -177,7 +202,7 @@ function createGlmClient(options = {}) {
     return {
       id: response.id || null,
       model: response.model || model,
-      provider: response.provider || "OpenRouter",
+      provider: response.provider || (useNano ? "NanoGPT" : "OpenRouter"),
       latencyMs,
       finishReason: choice?.finish_reason || "stop",
       text,
@@ -189,6 +214,7 @@ function createGlmClient(options = {}) {
         promptTokens,
         completionTokens,
         totalTokens,
+        cachedTokens,
       },
       cost,
     };
@@ -196,6 +222,7 @@ function createGlmClient(options = {}) {
 
   return {
     chatCompletion,
+    provider: useNano ? "nanogpt" : "openrouter",
     client: openrouterClient,
     capabilities: {
       image: true,

@@ -247,6 +247,48 @@ test("jev-client mengembalikan hasil normalisasi saat pilihan sah", async () => 
   assert.equal(res.sessionId, "wa-test-session");
 });
 
+test("jev-client: model utama gagal → cadangan dipakai, lalu model utama diistirahatkan", async () => {
+  const { resetFallbackState } = require("../ai/providers/jev-client");
+  const saved = { model: process.env.JEV_FALLBACK_MODEL, cooldown: process.env.JEV_FALLBACK_COOLDOWN_MIN };
+  process.env.JEV_FALLBACK_MODEL = "typesafe/jev-1.13";
+  process.env.JEV_FALLBACK_COOLDOWN_MIN = "10";
+  resetFallbackState();
+  const calls = [];
+  const ok = { data: { answers: { action: { choice: "reply", confidence: 0.9 } } } };
+  const mockHttp = {
+    post: async (url, payload) => {
+      calls.push(payload.model);
+      if (payload.model === "perplexity/pplx-decider-v1.3:free") {
+        const error = new Error("Service Unavailable");
+        error.response = { status: 503, data: { error: { message: "no endpoints" } } };
+        throw error;
+      }
+      return ok;
+    },
+  };
+  const questions = { action: { type: "choice", instructions: "pilih", criteria: { reply: "balas", ignore: "diam" } } };
+  try {
+    const jev = createJevClient({ httpClient: mockHttp, maxRetries: 0 });
+    const first = await jev.decide({ model: "perplexity/pplx-decider-v1.3:free", questions });
+    assert.equal(first.answers.action.choice, "reply");
+    assert.equal(first.fallbackFrom, "perplexity/pplx-decider-v1.3:free");
+    assert.deepEqual(calls, ["perplexity/pplx-decider-v1.3:free", "typesafe/jev-1.13"]);
+    // Selama istirahat, model utama tidak dicoba sama sekali.
+    calls.length = 0;
+    await jev.decide({ model: "perplexity/pplx-decider-v1.3:free", questions });
+    assert.deepEqual(calls, ["typesafe/jev-1.13"]);
+    // Pemanggil yang salah (tanpa pertanyaan) tetap error, tidak disamarkan cadangan.
+    resetFallbackState();
+    await assert.rejects(() => jev.decide({ model: "perplexity/pplx-decider-v1.3:free", questions: {} }), /wajib diisi/);
+  } finally {
+    resetFallbackState();
+    for (const [key, name] of [["model", "JEV_FALLBACK_MODEL"], ["cooldown", "JEV_FALLBACK_COOLDOWN_MIN"]]) {
+      if (saved[key] === undefined) delete process.env[name];
+      else process.env[name] = saved[key];
+    }
+  }
+});
+
 // ============================================================================
 // 3. GLM ADAPTER & TOOL CALL SAFETY TESTS
 // ============================================================================

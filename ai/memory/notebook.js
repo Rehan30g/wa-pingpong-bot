@@ -62,7 +62,7 @@ function factsForChat(chatId) {
  * Semua operasi terikat pada satu chat. `resolvePerson(name)` (opsional) memetakan
  * nama ke nomor peserta chat itu; `groupMemory()` (opsional) = teks memori compact.
  */
-function forChat({ chatId, sender = {}, resolvePerson = () => null, groupMemory = () => "", now = () => Date.now() }) {
+function forChat({ chatId, sender = {}, resolvePerson = () => null, groupMemory = () => "", episodeKey = chatId, now = () => Date.now() }) {
   function describeFact(fact) {
     return { id: fact.id, fact: fact.text, about: fact.aboutName, by: fact.byName, at: new Date(fact.at).toISOString().slice(0, 10) };
   }
@@ -112,7 +112,9 @@ function forChat({ chatId, sender = {}, resolvePerson = () => null, groupMemory 
         .map((sentence) => sentence.trim())
         .filter((sentence) => sentence && (!q.length || score(q, sentence) > 0))
         .slice(0, 6);
-      return { facts, from_compact_memory: compact, note: facts.length || compact.length ? undefined : "tidak ada yang cocok" };
+      // Arsip episode (ingatan jangka panjang, 21 Des): obrolan lama yang sudah tergusur dari memori compact.
+      const archive = q.length ? require("./episodes").search({ chatId: episodeKey, query, limit: 4, skipLatest: 0, minScore: 1 }) : [];
+      return { facts, from_compact_memory: compact, ...(archive.length ? { from_archive: archive } : {}), note: facts.length || compact.length || archive.length ? undefined : "tidak ada yang cocok" };
     },
 
     forget({ id }) {
@@ -153,6 +155,12 @@ function forChat({ chatId, sender = {}, resolvePerson = () => null, groupMemory 
     noteList() {
       const notes = load().notes[chatId] || {};
       return { notes: Object.entries(notes).sort((a, b) => b[1].updatedAt - a[1].updatedAt).map(([name, note]) => ({ title: name, updated: new Date(note.updatedAt).toISOString().slice(0, 16), preview: note.content.slice(0, 80) })) };
+    },
+
+    // Untuk prompt: urutan tetap (terlama dulu) supaya fakta baru hanya menambah di belakang
+    // dan tidak bergantung siapa yang sedang bicara (cache prompt).
+    stableFacts(limit = 40) {
+      return factsForChat(chatId).sort((a, b) => a.at - b.at).slice(-limit).map((fact) => `[${fact.id}] tentang ${fact.aboutName}: ${fact.text}`);
     },
 
     // Fakta ringkas untuk konteks prompt: tentang pengirim dulu, lalu yang terbaru.

@@ -148,7 +148,8 @@ test("dipanggil di tengah obrolan mesum: catatan konteks, tanpa stiker; stay_sil
     const request = mock.state.chat[0];
     assert.match(JSON.stringify(request.messages), /obrolan barusan mengarah ke hal seksual/);
     assert.ok(toolNames(request).includes("stay_silent"));
-    assert.ok(!toolNames(request).includes("send_sticker"));
+    // Alatnya tetap terdaftar (cache prompt), tapi koleksinya tidak ditawarkan dan kode menolaknya.
+    assert.doesNotMatch(JSON.stringify(request.messages), /Koleksi stiker yang boleh kamu pakai/);
     assert.equal(sock.sent.length, 0, "tanpa teks, tanpa reaction");
   } finally {
     await mock.stop();

@@ -45,9 +45,9 @@ test("remember/recall/forget: tentang pengirim, grup, atau peserta; dedupe; ters
 test("scope: fakta di DM tidak terlihat di grup dan sebaliknya; recall juga mencari memori compact", () => {
   fresh();
   notebook.forChat({ chatId: DM, sender: REHAN }).remember({ fact: "lagi sakit gigi" });
-  const group = notebook.forChat({ chatId: GROUP, sender: REHAN, groupMemory: () => "Rehan memakai Blender 3D. Kevin ingat karakter Shikara yang kalem." });
+  const group = notebook.forChat({ chatId: GROUP, sender: REHAN, groupMemory: () => "Rehan memakai Blender 3D. Galih ingat karakter Shikara yang kalem." });
   assert.deepEqual(group.recall({ query: "sakit gigi" }).facts, []);
-  assert.deepEqual(group.recall({ query: "Shikara" }).from_compact_memory, ["Kevin ingat karakter Shikara yang kalem."]);
+  assert.deepEqual(group.recall({ query: "Shikara" }).from_compact_memory, ["Galih ingat karakter Shikara yang kalem."]);
   assert.match(group.promptFacts().join("\n") || "kosong", /kosong/);
 });
 
@@ -55,10 +55,10 @@ test("catatan: tulis, tambah, baca dengan judul perkiraan, daftar", () => {
   fresh();
   const book = notebook.forChat({ chatId: GROUP, sender: REHAN });
   book.noteWrite({ title: "Keputusan rapat 26 Sep", content: "• Demo Grad Minggu\n• Budi bawa proyektor" });
-  book.noteWrite({ title: "keputusan rapat 26 sep", content: "• Kevin siapkan slide", mode: "append" });
+  book.noteWrite({ title: "keputusan rapat 26 sep", content: "• Galih siapkan slide", mode: "append" });
   const read = book.noteRead({ title: "rapat kemarin" });
   assert.equal(read.title, "Keputusan rapat 26 Sep");
-  assert.match(read.content, /Budi bawa proyektor\n• Kevin siapkan slide/);
+  assert.match(read.content, /Budi bawa proyektor\n• Galih siapkan slide/);
   assert.equal(book.noteList().notes.length, 1);
   assert.match(notebook.forChat({ chatId: DM }).noteRead({ title: "rapat" }).error, /tidak ditemukan/, "catatan grup tidak ada di DM");
 });
@@ -82,14 +82,14 @@ test("agent loop: fakta masuk konteks prompt, remember lewat tool menyimpan atas
     assert.ok(mock.state.chat[0].tools.some((t) => t.function?.name === "remember"));
     await groupAgent.processGroupMessage(args("n2", "@Grad rekomendasiin makanan buat aku"));
     const prompt = JSON.stringify(mock.state.chat.at(-1).messages);
-    assert.match(prompt, /Hal yang kamu ingat di chat ini/);
+    assert.match(prompt, /Fakta yang diminta diingat di chat ini/);
     assert.match(prompt, /tentang Rehan: alergi udang/);
 
     features.setGroupFeature(GROUP, "memori", false, { role: "admin" });
     await groupAgent.processGroupMessage(args("n3", "@Grad inget ini ya"));
     const last = mock.state.chat.at(-1);
     assert.ok(!(last.tools || []).some((t) => ["remember", "recall", "note_write"].includes(t.function?.name)));
-    assert.doesNotMatch(JSON.stringify(last.messages), /Hal yang kamu ingat/);
+    assert.doesNotMatch(JSON.stringify(last.messages), /Fakta yang diminta diingat/);
   } finally {
     await mock.stop();
   }
